@@ -1,0 +1,6 @@
+upstream/
+research/kernel-ref/
+# vendor firmware copied from the tablet: never commit
+firmware/tw220/
+*.img
+*.efi

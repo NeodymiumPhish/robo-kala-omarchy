@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# First-login TW220 Omarchy finalization: enables omarchy-tablet plugins/services,
+# verifies the ov9234 IR camera, and runs omaface setup + lock-screen/bar plugins.
+set -euo pipefail
+
+[ "$(id -u)" -ne 0 ] || { echo "run as your normal user, not root" >&2; exit 1; }
+command -v omarchy-shell >/dev/null 2>&1 && command -v hyprctl >/dev/null 2>&1 || {
+	echo "run this inside your live Hyprland/Omarchy session (Ghostty)" >&2
+	exit 1
+}
+
+echo "==> Enabling ydotoold user service"
+systemctl --user enable --now ydotool.service || true
+
+echo "==> Completing omarchy-tablet setup (plugins, gestures, dock watch, auto-rotate)"
+mkdir -p "$HOME/.config/tablet-mode"
+if [ ! -f "$HOME/.config/tablet-mode/keyboards" ]; then
+	printf '3499:1001   # Robo&Kala KB051 detachable pogo keyboard\n' > "$HOME/.config/tablet-mode/keyboards"
+fi
+"$HOME/.local/src/omarchy-tablet/install.sh" --no-deps
+systemctl --user enable --now tablet-gestures.service tablet-mode-watch.service tablet-rotate.service || true
+
+if command -v omarchy-audio-tuning >/dev/null 2>&1 && pacman -Q lsp-plugins-lv2 >/dev/null 2>&1; then
+	echo "==> Enabling TW220 speaker protection & tuning"
+	OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}" omarchy-audio-tuning on || true
+fi
+
+if command -v omarchy-camera-tuning >/dev/null 2>&1 && pacman -Q gst-plugin-libcamera gst-plugins-good python-gobject >/dev/null 2>&1; then
+	echo "==> Enabling TW220 Front & Back camera relays (v4l2loopback + libcamera)"
+	OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}" omarchy-camera-tuning on || true
+	systemctl --user enable --now tw220-back-camera-relay.service tw220-back-camera-guard.service || true
+fi
+
+echo "==> Verifying TW220 ov9234 IR camera"
+sudo /usr/local/bin/tw220-ir-camera prepare
+/usr/local/lib/omaface/omaface-engine probe
+
+echo "==> Setting up omaFace (PAM + lock/polkit plugin + omaface-widget)"
+omaface setup
+if ! omarchy plugin list --json 2>/dev/null | jq -e 'any(.[]; .id == "io.github.l0adn9.omaface-bar")' >/dev/null; then
+	omarchy plugin add https://github.com/L0adn9/omaface-widget --enable || true
+fi
+
+if [ -t 0 ]; then
+	read -r -p "Enroll your face for omaFace now? [Y/n] " ans
+	case "${ans:-y}" in
+	y|Y|yes|YES) omaface enroll ;;
+	*) echo "Run 'omaface enroll' whenever you're ready." ;;
+	esac
+fi

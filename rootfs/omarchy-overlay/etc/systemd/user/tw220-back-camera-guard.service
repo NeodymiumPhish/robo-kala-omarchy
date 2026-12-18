@@ -1,0 +1,16 @@
+[Unit]
+Description=Keep the TW220 back camera relay healthy
+ConditionPathExists=/usr/share/omarchy/default/camera/tunings/ntmer-tw220/back-camera-relay.env
+After=tw220-back-camera-relay.service
+Wants=tw220-back-camera-relay.service
+StartLimitIntervalSec=0
+
+[Service]
+Slice=session.slice
+ExecCondition=/usr/local/bin/tw220-camera-guard --needed
+ExecStart=/usr/local/bin/tw220-camera-guard tw220-back-camera-relay.service
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=pipewire.service

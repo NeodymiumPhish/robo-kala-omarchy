@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: CC0-1.0
+# Software ISP IPA configuration for Robo & Kala TW220 (SC8280XP).
+# Sets 10-bit black level of 64 (4096 in 16-bit) and two-illuminant sRGB CCM
+# (row sums = 1.00) for accurate color separation under indoor and daylight light.
+%YAML 1.1
+---
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 3000
+          ccm: [  1.60, -0.45, -0.15,
+                 -0.30,  1.55, -0.25,
+                 -0.10, -0.60,  1.70 ]
+        - ct: 6500
+          ccm: [  1.65, -0.50, -0.15,
+                 -0.25,  1.50, -0.25,
+                 -0.05, -0.50,  1.55 ]
+  - Adjust:
+  - Agc:

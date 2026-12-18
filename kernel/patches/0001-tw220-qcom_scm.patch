@@ -1,0 +1,22 @@
+From: Pengyu Luo <mitltlatltl@gmail.com>
+Subject: [PATCH] firmware: qcom: scm: Allow QSEECOM on Ntmer TW220
+
+Add the Ntmer TW220 to the allowlist (EFI variables via uefisecapp).
+Rebased onto v7.4-rc7 for Ntmer TW220.
+
+Signed-off-by: Pengyu Luo <mitltlatltl@gmail.com>
+---
+ drivers/firmware/qcom/qcom_scm.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2255,6 +2255,7 @@
+ 	{ .compatible = "microsoft,denali", },
+ 	{ .compatible = "microsoft,romulus13", },
+ 	{ .compatible = "microsoft,romulus15", },
++	{ .compatible = "ntmer,tw220" },
+ 	{ .compatible = "qcom,glymur-crd" },
+ 	{ .compatible = "qcom,glymur-qcb" },
+ 	{ .compatible = "qcom,hamoa-iot-evk" },

@@ -1,0 +1,57 @@
+From 397bbc2fcce06ac007b960eb6ca436462706d053 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Fri, 18 Dec 2026 14:22:55 -0500
+Subject: [PATCH] media: i2c: gc5035: align crop X offset to SGRBG10 Bayer
+ phase
+
+The driver reports MEDIA_BUS_FMT_SGRBG10_1X10 across all modes, and
+
+gc5035_2592x1944_regs uses even ISP crop X start {0x94, 0x08}. However,
+
+gc5035_global_regs ({0x94, 0x07}), gc5035_1296x972_regs ({0x94, 0x03}),
+
+and gc5035_1280x720_regs ({0x94, 0x0b}) use odd crop X offsets, shifting
+
+the Bayer grid by 1 column to SRGGB10 so libcamera mis-debayers green
+
+pixels as R/B and produces washed-out grey/green video with inverted
+
+AWB gains (< 1.0). Align all three register tables to even X offsets.
+---
+ drivers/media/i2c/gc5035.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/i2c/gc5035.c b/drivers/media/i2c/gc5035.c
+index f348bc98c..c49c9b2a6 100644
+--- a/drivers/media/i2c/gc5035.c
++++ b/drivers/media/i2c/gc5035.c
+@@ -433,7 +433,7 @@ static const struct gc5035_regval gc5035_global_regs[] = {
+ 	{0x91, 0x00},
+ 	{0x92, 0x08},
+ 	{0x93, 0x00},
+-	{0x94, 0x07},
++	{0x94, 0x08},
+ 	{0x95, 0x07},
+ 	{0x96, 0x98},
+ 	{0x97, 0x0a},
+@@ -740,7 +740,7 @@ static const struct gc5035_regval gc5035_1296x972_regs[] = {
+ 	{0x91, 0x00},
+ 	{0x92, 0x04},
+ 	{0x93, 0x00},
+-	{0x94, 0x03},
++	{0x94, 0x04},
+ 	{0x95, 0x03},
+ 	{0x96, 0xcc},
+ 	{0x97, 0x05},
+@@ -858,7 +858,7 @@ static const struct gc5035_regval gc5035_1280x720_regs[] = {
+ 	{0x91, 0x00},
+ 	{0x92, 0x0a},
+ 	{0x93, 0x00},
+-	{0x94, 0x0b},
++	{0x94, 0x0c},
+ 	{0x95, 0x02},
+ 	{0x96, 0xd0},
+ 	{0x97, 0x05},
+-- 
+2.47.3
+

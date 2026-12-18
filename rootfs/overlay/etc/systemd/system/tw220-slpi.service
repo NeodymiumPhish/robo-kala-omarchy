@@ -1,0 +1,11 @@
+[Unit]
+Description=Start Qualcomm SLPI remoteproc on TW220
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for r in /sys/class/remoteproc/remoteproc*; do [ "$(cat "$r/name" 2>/dev/null)" = "slpi" ] || continue; [ "$(cat "$r/state")" = "offline" ] && echo start > "$r/state"; i=0; while [ ! -e /dev/fastrpc-sdsp ] && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done; [ -e /dev/fastrpc-sdsp ]; exit $?; done; exit 1'
+
+[Install]
+WantedBy=multi-user.target

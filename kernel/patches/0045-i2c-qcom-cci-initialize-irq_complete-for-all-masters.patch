@@ -1,0 +1,34 @@
+From 18cb19cbaf1665e136bf045a98979ccadb3462f7 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 15:23:15 -0500
+Subject: [PATCH 45/48] i2c: qcom-cci: initialize irq_complete for all masters
+
+---
+ drivers/i2c/busses/i2c-qcom-cci.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/i2c/busses/i2c-qcom-cci.c b/drivers/i2c/busses/i2c-qcom-cci.c
+index 476526b09..63416a4e1 100644
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -682,6 +682,9 @@ static int cci_probe(struct platform_device *pdev)
+ 	if (!cci->data)
+ 		return -ENOENT;
+ 
++	for (i = 0; i < cci->data->num_masters; i++)
++		init_completion(&cci->master[i].irq_complete);
++
+ 	for_each_available_child_of_node_scoped(dev->of_node, child) {
+ 		struct cci_master *master;
+ 		u32 idx;
+@@ -721,7 +724,6 @@ static int cci_probe(struct platform_device *pdev)
+ 				master->mode = I2C_MODE_FAST_PLUS;
+ 		}
+ 
+-		init_completion(&master->irq_complete);
+ 	}
+ 
+ 	/* Memory */
+-- 
+2.47.3
+

@@ -1,0 +1,68 @@
+From 75934cbf0c5110a4ac4fa73c6ef1281a88a2d04c Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Tue, 15 Dec 2026 15:24:21 -0500
+Subject: [PATCH 21/22] dt-bindings: display: panel: rm69380: add Ntmer TW220
+ Sharp panel
+
+---
+ .../bindings/display/panel/raydium,rm69380.yaml  | 16 ++++++++++++++++
+ .../devicetree/bindings/vendor-prefixes.yaml     |  2 ++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/display/panel/raydium,rm69380.yaml b/Documentation/devicetree/bindings/display/panel/raydium,rm69380.yaml
+index ec445ff56..34d808243 100644
+--- a/Documentation/devicetree/bindings/display/panel/raydium,rm69380.yaml
++++ b/Documentation/devicetree/bindings/display/panel/raydium,rm69380.yaml
+@@ -21,6 +21,7 @@ properties:
+     items:
+       - enum:
+           - lenovo,j716f-edo-rm69380
++          - ntmer,tw220-sharp-rm69380
+       - const: raydium,rm69380
+     description: This indicates the panel manufacturer of the panel
+       that is in turn using the RM69380 panel driver. The compatible
+@@ -37,6 +38,9 @@ properties:
+   vddio-supply:
+     description: I/O voltage rail
+ 
++  avee-supply:
++    description: Negative analog voltage rail
++
+   reset-gpios:
+     maxItems: 1
+     description: phandle of gpio for reset line - This should be active low
+@@ -48,6 +52,18 @@ required:
+   - vddio-supply
+   - reset-gpios
+ 
++if:
++  properties:
++    compatible:
++      contains:
++        const: ntmer,tw220-sharp-rm69380
++then:
++  required:
++    - avee-supply
++else:
++  properties:
++    avee-supply: false
++
+ unevaluatedProperties: false
+ 
+ examples:
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index 5471a06f9..12b4297db 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -1228,6 +1228,8 @@ patternProperties:
+     description: Novatek
+   "^novtech,.*":
+     description: NovTech, Inc.
++  "^ntmer,.*":
++    description: Ntmer Technology (Robo & Kala tablets)
+   "^nuclei,.*":
+     description: Nuclei System Technology
+   "^numonyx,.*":
+-- 
+2.47.3
+

@@ -1,0 +1,11 @@
+[Unit]
+Description=Start Qualcomm CDSP remoteproc on TW220
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for r in /sys/class/remoteproc/remoteproc*; do [ "$(cat "$r/name" 2>/dev/null)" = "cdsp" ] || continue; [ "$(cat "$r/state")" = "offline" ] && echo start > "$r/state"; exit 0; done; exit 1'
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,19 @@
+[Unit]
+Description=TW220 back camera webcam relay (OV13B10)
+Before=wireplumber.service
+ConditionPathExists=/usr/share/omarchy/default/camera/tunings/ntmer-tw220/back-camera-relay.env
+
+[Service]
+Type=simple
+Slice=session.slice
+Environment=OMARCHY_CAMERA_RELAY_ENV=/usr/share/omarchy/default/camera/tunings/ntmer-tw220/back-camera-relay.env
+Environment=OMARCHY_CAMERA_RELAY_SOCKET=%t/tw220-back-camera-relay.sock
+ExecStartPre=-/usr/bin/omarchy-hw-wait-camera-access
+ExecStart=/usr/bin/omarchy-camera-relay
+ExecStartPost=-/usr/bin/omarchy-camera-relay --wait-ready
+TimeoutStartSec=10
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=pipewire.service

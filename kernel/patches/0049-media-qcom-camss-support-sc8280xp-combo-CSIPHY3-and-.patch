@@ -1,0 +1,437 @@
+From 2af66369a43dc55a15a599e3eeb2a8c350a187bc Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 16:55:20 -0500
+Subject: [PATCH 49/51] media: qcom: camss: support sc8280xp combo CSIPHY3 and
+ Y10-to-Y16 RDI unpack
+
+---
+ .../platform/qcom/camss/camss-csid-gen2.c     | 24 ++++++-
+ .../media/platform/qcom/camss/camss-csid.c    | 37 ++++++++++-
+ .../qcom/camss/camss-csiphy-3ph-1-0.c         | 57 +++++++++++++++--
+ .../media/platform/qcom/camss/camss-csiphy.c  | 64 +++++++++++++++----
+ .../media/platform/qcom/camss/camss-csiphy.h  |  1 +
+ drivers/media/platform/qcom/camss/camss-vfe.c |  2 +
+ drivers/media/platform/qcom/camss/camss.c     | 27 ++++++--
+ 7 files changed, 185 insertions(+), 27 deletions(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-csid-gen2.c b/drivers/media/platform/qcom/camss/camss-csid-gen2.c
+index eadcb2f7e..a9ce6b593 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid-gen2.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-gen2.c
+@@ -256,10 +256,14 @@ static void __csid_configure_testgen(struct csid_device *csid, u8 enable, u8 por
+ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc)
+ {
+ 	/* Source pads matching RDI channels on hardware. Pad 1 -> RDI0, Pad 2 -> RDI1, etc. */
+-	struct v4l2_mbus_framefmt *input_format = &csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
++	struct v4l2_mbus_framefmt *sink_format = &csid->fmt[MSM_CSID_PAD_SINK];
++	struct v4l2_mbus_framefmt *src_format = &csid->fmt[MSM_CSID_PAD_FIRST_SRC + port];
+ 	const struct csid_format_info *format = csid_get_fmt_entry(csid->res->formats->formats,
+ 								   csid->res->formats->nformats,
+-								   input_format->code);
++								   sink_format->code);
++	u32 decode_format = DECODE_FORMAT_PAYLOAD_ONLY;
++	u32 plain_format = 0;
++	u32 plain_align = 0;
+ 	u32 val;
+ 
+ 	/*
+@@ -276,11 +280,25 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8
+ 	 */
+ 	u8 dt_id = port & 0x03;
+ 
++	if (sink_format->code == MEDIA_BUS_FMT_Y10_1X10) {
++		if (src_format->code == MEDIA_BUS_FMT_Y16_1X16) {
++			decode_format = DECODE_FORMAT_UNCOMPRESSED_10_BIT;
++			plain_format = PLAIN_FORMAT_PLAIN16;
++			plain_align = PLAIN_ALIGNMENT_MSB;
++		} else if (src_format->code == MEDIA_BUS_FMT_Y10_2X8_PADHI_LE) {
++			decode_format = DECODE_FORMAT_UNCOMPRESSED_10_BIT;
++			plain_format = PLAIN_FORMAT_PLAIN16;
++			plain_align = PLAIN_ALIGNMENT_LSB;
++		}
++	}
++
+ 	val = 1 << RDI_CFG0_BYTE_CNTR_EN;
+ 	val |= 1 << RDI_CFG0_FORMAT_MEASURE_EN;
+ 	val |= 1 << RDI_CFG0_TIMESTAMP_EN;
+ 	/* note: for non-RDI path, this should be format->decode_format */
+-	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
++	val |= decode_format << RDI_CFG0_DECODE_FORMAT;
++	val |= plain_format << RDI_CFG0_PLAIN_FORMAT;
++	val |= plain_align << RDI_CFG0_PLAIN_ALIGNMENT;
+ 	val |= format->data_type << RDI_CFG0_DATA_TYPE;
+ 	val |= vc << RDI_CFG0_VIRTUAL_CHANNEL;
+ 	val |= dt_id << RDI_CFG0_DT_ID;
+diff --git a/drivers/media/platform/qcom/camss/camss-csid.c b/drivers/media/platform/qcom/camss/camss-csid.c
+index 51f20907f..5ef0df388 100644
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -655,6 +655,7 @@ u32 csid_src_pad_code(struct csid_device *csid, u32 sink_code,
+ 	case MEDIA_BUS_FMT_Y10_1X10:
+ 	{
+ 		u32 src_code[] = {
++			MEDIA_BUS_FMT_Y16_1X16,
+ 			MEDIA_BUS_FMT_Y10_1X10,
+ 			MEDIA_BUS_FMT_Y10_2X8_PADHI_LE,
+ 		};
+@@ -748,6 +749,8 @@ static int csid_set_power(struct v4l2_subdev *sd, int on)
+ 	return ret;
+ }
+ 
++static u32 csid_get_lane_assign(struct csiphy_lanes_cfg *lane_cfg, int num_lanes);
++
+ /*
+  * csid_set_stream - Enable/disable streaming on CSID module
+  * @sd: CSID V4L2 subdevice
+@@ -772,9 +775,36 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
+ 			}
+ 		}
+ 
+-		if (!csid->testgen.enabled &&
+-		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
++		if (!csid->testgen.enabled && !csid->tpg_linked) {
++			struct media_pad *remote;
++			struct v4l2_subdev *remote_sd;
++			struct csiphy_device *csiphy;
++			struct csiphy_lanes_cfg *lane_cfg;
++			u32 lane_assign;
++
++			remote = media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]);
++			if (!remote)
++				return -ENOLINK;
++
++			remote_sd = media_entity_to_v4l2_subdev(remote->entity);
++			csiphy = v4l2_get_subdevdata(remote_sd);
++			if (!csiphy->cfg.csi2)
++				return -ENOLINK;
++
++			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
++			lane_assign = csid_get_lane_assign(lane_cfg, lane_cfg->num_data);
++			if (csid->phy.csiphy_id != csiphy->id ||
++			    csid->phy.lane_cnt != lane_cfg->num_data ||
++			    csid->phy.lane_assign != lane_assign) {
++				csid->phy.csiphy_id = csiphy->id;
++				csid->phy.lane_cnt = lane_cfg->num_data;
++				csid->phy.lane_assign = lane_assign;
++				csid->phy.need_vc_update = true;
++			}
++		} else if (!csid->testgen.enabled &&
++			   !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK])) {
+ 			return -ENOLINK;
++		}
+ 	}
+ 
+ 	if (csid->phy.need_vc_update) {
+@@ -1008,6 +1038,9 @@ static int csid_set_format(struct v4l2_subdev *sd,
+ 			format = __csid_get_format(csid, sd_state, i, fmt->which);
+ 
+ 			*format = fmt->format;
++			format->code = csid->res->hw_ops->src_pad_code(csid,
++								       fmt->format.code,
++								       0, 0);
+ 			csid_try_format(csid, sd_state, i, format, fmt->which);
+ 		}
+ 	}
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index 638f77263..82fbf9162 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -294,6 +294,39 @@ csiphy_lane_regs lane_regs_sc8280xp[] = {
+ 	{0x0664, 0x7F, 0x00, CSIPHY_DEFAULT_PARAMS},
+ };
+ 
++/* GEN2 1.1 2PH combo upper half (DL2 + CLK1 on DL3) */
++static const struct
++csiphy_lane_regs lane_regs_sc8280xp_combo[] = {
++	{0x0404, 0x0C, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x042C, 0x01, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0434, 0x07, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x041C, 0x08, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0414, 0x60, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0428, 0x0A, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x043C, 0xB8, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0400, 0x8D, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0408, 0x0E, 0x00, CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{0x040C, 0x00, 0x00, CSIPHY_DNP_PARAMS},
++	{0x0410, 0x52, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0438, 0xFE, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0460, 0x31, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0464, 0x7F, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0604, 0x0C, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x062C, 0x01, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0634, 0x07, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x061C, 0x08, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0614, 0x60, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0628, 0x0E, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x063C, 0xB8, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0600, 0x80, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0608, 0x0E, 0x00, CSIPHY_SETTLE_CNT_LOWER_BYTE},
++	{0x060C, 0xA5, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0610, 0x52, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0638, 0x1F, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0660, 0x31, 0x00, CSIPHY_DEFAULT_PARAMS},
++	{0x0664, 0x7F, 0x00, CSIPHY_DEFAULT_PARAMS},
++};
++
+ /* GEN2 1.2.1 2PH */
+ static const struct
+ csiphy_lane_regs lane_regs_sm8250[] = {
+@@ -1085,10 +1118,10 @@ static void csiphy_gen1_config_lanes(struct csiphy_device *csiphy,
+ }
+ 
+ static void csiphy_gen2_config_lanes(struct csiphy_device *csiphy,
+-				     u8 settle_cnt)
++				     const struct csiphy_lane_regs *r,
++				     int array_size, u8 settle_cnt)
+ {
+-	const struct csiphy_lane_regs *r = csiphy->regs->lane_regs;
+-	int i, array_size = csiphy->regs->lane_array_size;
++	int i;
+ 	u32 val;
+ 
+ 	for (i = 0; i < array_size; i++, r++) {
+@@ -1154,13 +1187,18 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ {
+ 	struct csiphy_lanes_cfg *c = &cfg->csi2->lane_cfg;
+ 	struct csiphy_device_regs *regs = csiphy->regs;
++	const struct csiphy_lane_regs *lane_regs = regs->lane_regs;
++	int lane_array_size = regs->lane_array_size;
++	bool sc8280xp_combo =
++		csiphy->camss->res->version == CAMSS_8280XP && cfg->combo_mode;
+ 	u8 settle_cnt;
+ 	u8 val;
+ 	int i;
+ 
+ 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+ 
+-	val = CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
++	val = sc8280xp_combo ? BIT(6) :
++	      CSIPHY_3PH_CMN_CSI_COMMON_CTRL5_CLK_ENABLE;
+ 	for (i = 0; i < c->num_data; i++)
+ 		val |= BIT(c->data[i].pos * 2);
+ 
+@@ -1175,12 +1213,21 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
+ 	writel_relaxed(val, csiphy->base +
+ 		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 7));
+ 
++	if (sc8280xp_combo) {
++		writel_relaxed(0x01, csiphy->base +
++			       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
++		usleep_range(1000, 1500);
++		lane_regs = lane_regs_sc8280xp_combo;
++		lane_array_size = ARRAY_SIZE(lane_regs_sc8280xp_combo);
++	}
++
+ 	val = 0x00;
+ 	writel_relaxed(val, csiphy->base +
+ 		       CSIPHY_3PH_CMN_CSI_COMMON_CTRLn(regs->offset, 0));
+ 
+ 	if (csiphy_is_gen2(csiphy->camss->res->version))
+-		csiphy_gen2_config_lanes(csiphy, settle_cnt);
++		csiphy_gen2_config_lanes(csiphy, lane_regs, lane_array_size,
++					 settle_cnt);
+ 	else
+ 		csiphy_gen1_config_lanes(csiphy, cfg, settle_cnt);
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy.c b/drivers/media/platform/qcom/camss/camss-csiphy.c
+index cdb803843..7d1b8c719 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.c
+@@ -142,10 +142,14 @@ static int csiphy_set_clock_rates_legacy(struct csiphy_device *csiphy)
+ 	s64 link_freq;
+ 	int i, j;
+ 	int ret;
+-
+ 	u8 bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
+ 				csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
+-	u8 num_lanes = csiphy->cfg.csi2->lane_cfg.num_data;
++	u8 num_lanes;
++
++	if (!csiphy->cfg.csi2)
++		return -EINVAL;
++
++	num_lanes = csiphy->cfg.csi2->lane_cfg.num_data;
+ 
+ 	link_freq = camss_get_link_freq(&csiphy->subdev.entity, bpp, num_lanes);
+ 	if (link_freq < 0)
+@@ -268,12 +272,18 @@ static int csiphy_stream_on_legacy(struct csiphy_device *csiphy)
+ {
+ 	struct csiphy_config *cfg = &csiphy->cfg;
+ 	s64 link_freq;
+-	u8 lane_mask = csiphy->res->hw_ops->get_lane_mask(&cfg->csi2->lane_cfg);
++	u8 lane_mask;
+ 	u8 bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
+ 				csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
+-	u8 num_lanes = csiphy->cfg.csi2->lane_cfg.num_data;
++	u8 num_lanes;
+ 	u8 val;
+ 
++	if (!cfg->csi2)
++		return -EINVAL;
++
++	lane_mask = csiphy->res->hw_ops->get_lane_mask(&cfg->csi2->lane_cfg);
++	num_lanes = cfg->csi2->lane_cfg.num_data;
++
+ 	link_freq = camss_get_link_freq(&csiphy->subdev.entity, bpp, num_lanes);
+ 
+ 	if (link_freq < 0) {
+@@ -326,14 +336,20 @@ static int csiphy_stream_on(struct csiphy_device *csiphy)
+ {
+ 	u8 bpp = csiphy_get_bpp(csiphy->res->formats->formats, csiphy->res->formats->nformats,
+ 				csiphy->fmt[MSM_CSIPHY_PAD_SINK].code);
+-	struct csiphy_lanes_cfg *lncfg = &csiphy->cfg.csi2->lane_cfg;
++	struct csiphy_lanes_cfg *lncfg;
+ 	struct phy_configure_opts_mipi_dphy *dphy_cfg;
+ 	union phy_configure_opts dphy_opts = { 0 };
+ 	struct device *dev = csiphy->camss->dev;
+-	u8 num_lanes = lncfg->num_data;
++	u8 num_lanes;
+ 	s64 link_freq;
+ 	int ret;
+ 
++	if (!csiphy->cfg.csi2)
++		return -EINVAL;
++
++	lncfg = &csiphy->cfg.csi2->lane_cfg;
++	num_lanes = lncfg->num_data;
++
+ 	dphy_cfg = &dphy_opts.mipi_dphy;
+ 
+ 	link_freq = camss_get_link_freq(&csiphy->subdev.entity, bpp, num_lanes);
+@@ -854,18 +870,44 @@ static int csiphy_link_setup(struct media_entity *entity,
+ 			     const struct media_pad *local,
+ 			     const struct media_pad *remote, u32 flags)
+ {
++	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(entity);
++	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
++
++	if (local->flags & MEDIA_PAD_FL_SINK) {
++		struct v4l2_subdev *sensor_sd;
++		struct camss_async_subdev *csd;
++
++		if (media_pad_is_streaming(local) ||
++		    media_pad_is_streaming(&csiphy->pads[MSM_CSIPHY_PAD_SRC]))
++			return -EBUSY;
++
++		if (!(flags & MEDIA_LNK_FL_ENABLED)) {
++			csiphy->cfg.csi2 = NULL;
++			csiphy->cfg.combo_mode = 0;
++			return 0;
++		}
++
++		if (media_pad_remote_pad_first(local))
++			return -EBUSY;
++
++		sensor_sd = media_entity_to_v4l2_subdev(remote->entity);
++		csd = sensor_sd->host_priv;
++		if (!csd)
++			return -EINVAL;
++
++		csiphy->cfg.csi2 = &csd->interface.csi2;
++		csiphy->cfg.combo_mode =
++			(csd->interface.csi2.lane_cfg.clk.pos != 7) ? 1 : 0;
++		return 0;
++	}
++
+ 	if ((local->flags & MEDIA_PAD_FL_SOURCE) &&
+ 	    (flags & MEDIA_LNK_FL_ENABLED)) {
+-		struct v4l2_subdev *sd;
+-		struct csiphy_device *csiphy;
+ 		struct csid_device *csid;
+ 
+ 		if (media_pad_remote_pad_first(local))
+ 			return -EBUSY;
+ 
+-		sd = media_entity_to_v4l2_subdev(entity);
+-		csiphy = v4l2_get_subdevdata(sd);
+-
+ 		sd = media_entity_to_v4l2_subdev(remote->entity);
+ 		csid = v4l2_get_subdevdata(sd);
+ 
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy.h b/drivers/media/platform/qcom/camss/camss-csiphy.h
+index 8c3319f2c..fd85367c1 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.h
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.h
+@@ -101,6 +101,7 @@ struct csiphy_device {
+ 	struct camss *camss;
+ 	struct phy *phy;
+ 	u8 id;
++	u8 sensor_count;
+ 	struct v4l2_subdev subdev;
+ 	struct media_pad pads[MSM_CSIPHY_PADS_NUM];
+ 	void __iomem *base;
+diff --git a/drivers/media/platform/qcom/camss/camss-vfe.c b/drivers/media/platform/qcom/camss/camss-vfe.c
+index ad09593f5..477d30b60 100644
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -172,6 +172,8 @@ static const struct camss_format_info formats_rdi_845[] = {
+ 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+ 	{ MEDIA_BUS_FMT_Y10_2X8_PADHI_LE, 16, V4L2_PIX_FMT_Y10, 1,
+ 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
++	{ MEDIA_BUS_FMT_Y16_1X16, 16, V4L2_PIX_FMT_Y16, 1,
++	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
+ };
+ 
+ static const struct camss_format_info formats_pix_8x16[] = {
+diff --git a/drivers/media/platform/qcom/camss/camss.c b/drivers/media/platform/qcom/camss/camss.c
+index f8e5cf9f3..4e140ffd3 100644
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -5199,8 +5199,15 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
+ 	u8 id = csd->interface.csiphy_id;
+ 	struct csiphy_device *csiphy = &camss->csiphy[id];
+ 
+-	csiphy->cfg.csi2 = &csd->interface.csi2;
+-	subdev->host_priv = csiphy;
++	csiphy->sensor_count++;
++	/* Prefer standard (non-combo) sensor as default active link when sharing a PHY */
++	if (!csiphy->cfg.csi2 ||
++	    (csiphy->cfg.combo_mode && csd->interface.csi2.lane_cfg.clk.pos == 7)) {
++		csiphy->cfg.csi2 = &csd->interface.csi2;
++		csiphy->cfg.combo_mode =
++			(csd->interface.csi2.lane_cfg.clk.pos != 7) ? 1 : 0;
++	}
++	subdev->host_priv = csd;
+ 
+ 	return 0;
+ }
+@@ -5212,14 +5219,17 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
+ 	struct v4l2_subdev *sd;
+ 
+ 	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
+-		struct csiphy_device *csiphy = sd->host_priv;
++		struct camss_async_subdev *csd = sd->host_priv;
++		struct csiphy_device *csiphy;
+ 		struct media_entity *input, *sensor;
+ 		unsigned int i;
++		u32 link_flags;
+ 		int ret;
+ 
+-		if (!csiphy)
++		if (!csd)
+ 			continue;
+ 
++		csiphy = &camss->csiphy[csd->interface.csiphy_id];
+ 		input = &csiphy->subdev.entity;
+ 		sensor = &sd->entity;
+ 
+@@ -5233,9 +5243,14 @@ static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
+ 			return -EINVAL;
+ 		}
+ 
++		if (csiphy->sensor_count > 1)
++			link_flags = (csiphy->cfg.csi2 == &csd->interface.csi2) ?
++				     MEDIA_LNK_FL_ENABLED : 0;
++		else
++			link_flags = MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED;
++
+ 		ret = media_create_pad_link(sensor, i, input,
+-					    MSM_CSIPHY_PAD_SINK,
+-					    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
++					    MSM_CSIPHY_PAD_SINK, link_flags);
+ 		if (ret < 0) {
+ 			camss_link_err(camss, sensor->name, input->name, ret);
+ 			return ret;
+-- 
+2.47.3
+

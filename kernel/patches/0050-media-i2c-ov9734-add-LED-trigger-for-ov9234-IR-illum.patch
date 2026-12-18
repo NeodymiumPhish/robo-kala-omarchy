@@ -1,0 +1,84 @@
+From d48b16ec560fe5a14ba1840b5e4dbd47f1b1eb25 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 16:55:52 -0500
+Subject: [PATCH 50/51] media: i2c: ov9734: add LED trigger for ov9234 IR
+ illuminator
+
+---
+ drivers/media/i2c/ov9734.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/media/i2c/ov9734.c b/drivers/media/i2c/ov9734.c
+index 3563b2f6a..d6502ca2a 100644
+--- a/drivers/media/i2c/ov9734.c
++++ b/drivers/media/i2c/ov9734.c
+@@ -6,6 +6,7 @@
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/leds.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -339,6 +340,7 @@ struct ov9734 {
+ 	struct regulator_bulk_data supplies[ARRAY_SIZE(ov9734_supply_names)];
+ 	struct gpio_desc *reset;
+ 	u32 mbus_code;
++	struct led_trigger *ir_trigger;
+ 
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+@@ -654,12 +656,16 @@ static int ov9734_start_streaming(struct ov9734 *ov9734)
+ 			       1, OV9734_MODE_STREAMING);
+ 	if (ret)
+ 		dev_err(ov9734->dev, "failed to start stream");
++	else
++		led_trigger_event(ov9734->ir_trigger, LED_FULL);
+ 
+ 	return ret;
+ }
+ 
+ static void ov9734_stop_streaming(struct ov9734 *ov9734)
+ {
++	led_trigger_event(ov9734->ir_trigger, LED_OFF);
++
+ 	if (ov9734_write_reg(ov9734, OV9734_REG_MODE_SELECT,
+ 			     1, OV9734_MODE_STANDBY))
+ 		dev_err(ov9734->dev, "failed to stop stream");
+@@ -897,6 +903,7 @@ static int ov9734_power_off(struct device *dev)
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct ov9734 *ov9734 = to_ov9734(sd);
+ 
++	led_trigger_event(ov9734->ir_trigger, LED_OFF);
+ 	clk_disable_unprepare(ov9734->clk);
+ 	usleep_range(5000, 5500);
+ 	gpiod_set_value_cansleep(ov9734->reset, 1);
+@@ -962,6 +969,7 @@ static void ov9734_remove(struct i2c_client *client)
+ 	if (!pm_runtime_status_suspended(ov9734->dev))
+ 		ov9734_power_off(ov9734->dev);
+ 	pm_runtime_set_suspended(ov9734->dev);
++	led_trigger_unregister_simple(ov9734->ir_trigger);
+ 	mutex_destroy(&ov9734->mutex);
+ }
+ 
+@@ -1054,6 +1062,9 @@ static int ov9734_probe(struct i2c_client *client)
+ 	pm_runtime_enable(ov9734->dev);
+ 	pm_runtime_idle(ov9734->dev);
+ 
++	if (ov9734->mbus_code == MEDIA_BUS_FMT_Y10_1X10)
++		led_trigger_register_simple("ov9234-ir", &ov9734->ir_trigger);
++
+ 	ret = v4l2_async_register_subdev_sensor(&ov9734->sd);
+ 	if (ret < 0) {
+ 		dev_err(ov9734->dev, "failed to register V4L2 subdev: %d",
+@@ -1068,6 +1079,7 @@ static int ov9734_probe(struct i2c_client *client)
+ 	if (!pm_runtime_status_suspended(ov9734->dev))
+ 		ov9734_power_off(ov9734->dev);
+ 	pm_runtime_set_suspended(ov9734->dev);
++	led_trigger_unregister_simple(ov9734->ir_trigger);
+ 	media_entity_cleanup(&ov9734->sd.entity);
+ 	v4l2_ctrl_handler_free(ov9734->sd.ctrl_handler);
+ 	mutex_destroy(&ov9734->mutex);
+-- 
+2.47.3
+

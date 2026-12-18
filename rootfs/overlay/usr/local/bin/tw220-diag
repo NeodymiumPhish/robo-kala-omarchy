@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Collect display/backlight bring-up state on the TW220. Run as root:
+#   sudo tw220-diag            -> /root/tw220-diag-<date>.tar.gz
+#   sudo tw220-diag --bl-test  -> also steps brightness 0/27/1000/2047/4095
+set -uo pipefail
+
+OUT=$(mktemp -d /tmp/tw220-diag.XXXX)
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+
+run() { local f=$1; shift; { echo "# $*"; "$@"; } > "$OUT/$f" 2>&1; }
+
+run uname.txt        uname -a
+run cmdline.txt      cat /proc/cmdline
+run dmesg.txt        dmesg
+run dmesg-display.txt bash -c "dmesg | grep -iE 'dsi|dpu|mdss|msm|panel|rm69380|drm|backlight|simple-framebuffer|simpledrm|regulator|probe defer' "
+run lsmod.txt        lsmod
+run deferred.txt     cat /sys/kernel/debug/devices_deferred
+run regulators.txt   cat /sys/kernel/debug/regulator/regulator_summary
+run clocks.txt       bash -c "grep -iE 'byte|pclk|esc|mdp|disp_cc|dsi' /sys/kernel/debug/clk/clk_summary"
+run genpd.txt        cat /sys/kernel/debug/pm_genpd/pm_genpd_summary
+run gpio.txt         cat /sys/kernel/debug/gpio
+run pinctrl.txt      bash -c "cat /sys/kernel/debug/pinctrl/*/pinmux-pins | grep -E 'pin (25|55|109) '"
+run backlight.txt    bash -c 'for b in /sys/class/backlight/*; do echo "$b"; for a in type brightness actual_brightness max_brightness bl_power; do printf "  %s=%s\n" $a "$(cat $b/$a 2>&1)"; done; done'
+run drm-connectors.txt bash -c 'for c in /sys/class/drm/card*-*; do echo "$c status=$(cat $c/status) enabled=$(cat $c/enabled)"; head -3 $c/modes; done'
+run drm-state.txt    bash -c 'cat /sys/kernel/debug/dri/*/state'
+run dsi-debugfs.txt  bash -c 'ls -R /sys/kernel/debug/dri/ | head -100'
+run fb.txt           bash -c 'cat /proc/fb; ls -l /dev/dri'
+run qcom-stats.txt   bash -c 'for f in /sys/kernel/debug/qcom_stats/*; do echo "== $f"; cat $f; done'
+run remoteproc.txt   bash -c 'for r in /sys/class/remoteproc/*; do echo "$r $(cat $r/name) $(cat $r/state) $(cat $r/firmware)"; done'
+
+if [ "${1:-}" = "--bl-test" ]; then
+	for b in /sys/class/backlight/*; do
+		for v in 0 27 1000 2047 4095 2047; do
+			echo "$v" > "$b/brightness"
+			echo "$b <- $v: rc=$? actual=$(cat $b/actual_brightness 2>&1)" >> "$OUT/bl-test.txt"
+			sleep 2
+		done
+	done
+	dmesg | tail -50 > "$OUT/dmesg-after-bl-test.txt"
+fi
+
+TAR=/root/tw220-diag-$(date +%Y%m%d-%H%M%S).tar.gz
+tar -C "$OUT" -czf "$TAR" .
+rm -rf "$OUT"
+echo "$TAR"

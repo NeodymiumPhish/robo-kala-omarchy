@@ -1,0 +1,66 @@
+From df30964565fca9a270649f0b0207c5aa32dd2403 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 14:17:52 -0500
+Subject: [PATCH] arm64: dts: qcom: sc8280xp-ntmer-tw220: enable DP audio and
+ NTM_TW220 Wi-Fi variant
+
+Add dp0-dai-link and dp1-dai-link under &sound matching sc8280xp-lenovo-thinkpad-x13s.dts to route USB-C DisplayPort audio via DISPLAY_PORT_RX_0/1, and change qcom,calibration-variant from TW220 to NTM_TW220 to match upstream linux-firmware WCN6855 board-2.bin.
+---
+ .../boot/dts/qcom/sc8280xp-ntmer-tw220.dts    | 34 ++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+index 715b2c2ba..fd891fb56 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+@@ -877,7 +877,7 @@ wifi@0 {
+ 		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
+ 		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
+ 
+-		qcom,calibration-variant = "TW220";
++		qcom,calibration-variant = "NTM_TW220";
+ 	};
+ };
+ 
+@@ -1095,6 +1095,38 @@ platform {
+ 			sound-dai = <&q6apm>;
+ 		};
+ 	};
++
++	dp0-dai-link {
++		link-name = "DP0 Playback";
++
++		cpu {
++			sound-dai = <&q6apmbedai DISPLAY_PORT_RX_0>;
++		};
++
++		codec {
++			sound-dai = <&mdss0_dp0>;
++		};
++
++		platform {
++			sound-dai = <&q6apm>;
++		};
++	};
++
++	dp1-dai-link {
++		link-name = "DP1 Playback";
++
++		cpu {
++			sound-dai = <&q6apmbedai DISPLAY_PORT_RX_1>;
++		};
++
++		codec {
++			sound-dai = <&mdss0_dp1>;
++		};
++
++		platform {
++			sound-dai = <&q6apm>;
++		};
++	};
+ };
+ 
+ &swr0 {
+-- 
+2.47.3
+

@@ -1,0 +1,83 @@
+From ba8a9cdff6809a9fb90302a78107c26e73719cae Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Wed, 16 Dec 2026 15:05:38 -0500
+Subject: [PATCH] clk: qcom: gcc-sc8280xp: let the PCIe GDSCs collapse in
+ suspend
+
+The PCIe GDSCs are described as PWRSTS_RET_ON, so gdsc_disable() returns
+without touching the hardware and the PCIe controllers stay powered
+through s2idle even after pcie-qcom has stopped the link and dropped its
+interconnect votes.
+
+On the Ntmer TW220 (SC8280XP) this makes the SoC reset when it wakes
+from the system-level low-power state: with both root ports in D3 and no
+device left voting for DDR in the RPMh sleep set, the board resets at the
+RTC wake (RAM lost). Keeping one PCIe link (and its 1 kBps DDR vote) up
+avoids the reset but blocks CX collapse and DDR low power.
+
+Armada found the same on SM8550/SM8650 ("a powered controller still needs
+its system-NoC path, so the sleep set has to keep a NoC bandwidth vote or
+the system-level low power mode never returns") and fixed it by letting
+the GDSCs power off.
+
+Caveat: if a controller keeps its link up across suspend (an endpoint
+vetoes D3cold), genpd now really powers the GDSC off. Handle that case
+before upstreaming.
+
+Link: https://github.com/armada-os/armada/pull/746
+---
+ drivers/clk/qcom/gcc-sc8280xp.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/clk/qcom/gcc-sc8280xp.c b/drivers/clk/qcom/gcc-sc8280xp.c
+index 918c70648..814cd0f77 100644
+--- a/drivers/clk/qcom/gcc-sc8280xp.c
++++ b/drivers/clk/qcom/gcc-sc8280xp.c
+@@ -6781,7 +6781,7 @@ static struct gdsc pcie_2a_gdsc = {
+ 	.pd = {
+ 		.name = "pcie_2a_gdsc",
+ 	},
+-	.pwrsts = PWRSTS_RET_ON,
++	.pwrsts = PWRSTS_OFF_ON,
+ 	.flags = VOTABLE | RETAIN_FF_ENABLE,
+ };
+ 
+@@ -6792,7 +6792,7 @@ static struct gdsc pcie_2b_gdsc = {
+ 	.pd = {
+ 		.name = "pcie_2b_gdsc",
+ 	},
+-	.pwrsts = PWRSTS_RET_ON,
++	.pwrsts = PWRSTS_OFF_ON,
+ 	.flags = VOTABLE | RETAIN_FF_ENABLE,
+ };
+ 
+@@ -6803,7 +6803,7 @@ static struct gdsc pcie_3a_gdsc = {
+ 	.pd = {
+ 		.name = "pcie_3a_gdsc",
+ 	},
+-	.pwrsts = PWRSTS_RET_ON,
++	.pwrsts = PWRSTS_OFF_ON,
+ 	.flags = VOTABLE | RETAIN_FF_ENABLE,
+ };
+ 
+@@ -6814,7 +6814,7 @@ static struct gdsc pcie_3b_gdsc = {
+ 	.pd = {
+ 		.name = "pcie_3b_gdsc",
+ 	},
+-	.pwrsts = PWRSTS_RET_ON,
++	.pwrsts = PWRSTS_OFF_ON,
+ 	.flags = VOTABLE | RETAIN_FF_ENABLE,
+ };
+ 
+@@ -6825,7 +6825,7 @@ static struct gdsc pcie_4_gdsc = {
+ 	.pd = {
+ 		.name = "pcie_4_gdsc",
+ 	},
+-	.pwrsts = PWRSTS_RET_ON,
++	.pwrsts = PWRSTS_OFF_ON,
+ 	.flags = VOTABLE | RETAIN_FF_ENABLE,
+ };
+ 
+-- 
+2.47.3
+

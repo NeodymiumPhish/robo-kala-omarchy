@@ -1,0 +1,25 @@
+# Preconfigured for Ntmer/Robo&Kala TW220 (ov9234 via qcom-camss RDI0, greetd login).
+lock=on
+login=off
+sudo=on
+polkit=on
+
+confirm=on
+timeout_choose=30
+
+attention=on
+
+threshold=0.55
+match_frames=2
+min_face_width=70
+
+timeout_sudo=4
+timeout_polkit=5
+timeout_lock=6
+timeout_login=6
+
+rgb_fallback=off
+head_turns=off
+threshold_rgb=0.60
+
+device=/dev/v4l/by-path/platform-ac5a000.camss-video-index0

@@ -1,0 +1,100 @@
+From cb12b1edd712169143ecbf3b93cb1b7e39600fee Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 17:03:25 -0500
+Subject: [PATCH 51/51] arm64: dts: qcom: sc8280xp: add pmc8280c flash and
+ enable TW220 ov9234 IR camera
+
+---
+ .../boot/dts/qcom/sc8280xp-ntmer-tw220.dts    | 40 ++++++++++++++++++-
+ arch/arm64/boot/dts/qcom/sc8280xp-pmics.dtsi  |  6 +++
+ 2 files changed, 44 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+index 2f23760ec..e97309f7b 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+@@ -1678,18 +1678,34 @@ csiphy2_ep: endpoint@0 {
+ 		};
+ 
+ 		port@3 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
+ 			csiphy3_ep: endpoint@0 {
+ 				reg = <0>;
+ 				clock-lanes = <7>;
+ 				data-lanes = <0 1>;
+ 				remote-endpoint = <&gc5035_ep>;
+ 			};
++
++			csiphy3_ep1: endpoint@1 {
++				reg = <1>;
++				clock-lanes = <6>;
++				data-lanes = <2>;
++				remote-endpoint = <&ov9234_ep>;
++			};
+ 		};
+ 	};
+ };
+ 
+ &cci0 {
+-	/* Disabled until sc8280xp combo-CSIPHY3 split capture is supported for ov9234. */
++	pinctrl-names = "default", "sleep";
++	pinctrl-0 = <&cci0_i2c1_default>;
++	pinctrl-1 = <&cci0_i2c1_sleep>;
++	status = "okay";
++};
++
++&cci0_i2c0 {
+ 	status = "disabled";
+ };
+ 
+@@ -1713,7 +1729,27 @@ camera@36 {
+ 		avdd-supply = <&vreg_l6q>;
+ 		dovdd-supply = <&vreg_l3q>;
+ 
+-		status = "disabled";
++		port {
++			ov9234_ep: endpoint {
++				data-lanes = <1>;
++				link-frequencies = /bits/ 64 <180000000>;
++				remote-endpoint = <&csiphy3_ep1>;
++			};
++		};
++	};
++};
++
++&pmc8280c_flash {
++	status = "okay";
++
++	led-0 {
++		function = LED_FUNCTION_FLASH;
++		color = <LED_COLOR_ID_IR>;
++		led-sources = <1>, <4>;
++		led-max-microamp = <350000>;
++		flash-max-microamp = <700000>;
++		flash-max-timeout-us = <1280000>;
++		linux,default-trigger = "ov9234-ir";
+ 	};
+ };
+ 
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-pmics.dtsi b/arch/arm64/boot/dts/qcom/sc8280xp-pmics.dtsi
+index 307df1d3d..b2820ec31 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-pmics.dtsi
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-pmics.dtsi
+@@ -248,6 +248,12 @@ pmc8280c_lpg: pwm {
+ 
+ 			status = "disabled";
+ 		};
++
++		pmc8280c_flash: led-controller@ee00 {
++			compatible = "qcom,pm8350c-flash-led", "qcom,spmi-flash-led";
++			reg = <0xee00>;
++			status = "disabled";
++		};
+ 	};
+ 
+ 	pmc8280_2: pmic@3 {
+-- 
+2.47.3
+

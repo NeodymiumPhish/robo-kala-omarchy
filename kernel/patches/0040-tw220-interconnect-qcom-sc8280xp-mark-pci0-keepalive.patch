@@ -1,0 +1,27 @@
+From 749beccd3235a1fb0111b91421cb15a119b1ed77 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 11:28:08 -0500
+Subject: [PATCH] interconnect: qcom: sc8280xp: mark PCI0 BCM keepalive
+
+On the Ntmer TW220 (sc8280xp), once both PCIe controllers power down across s2idle and disable their pcie-mem interconnect paths, waking from system-level sleep with no PCI0 vote in the RPMh wake set resets the board.
+
+Mark bcm_pci0 as keepalive so bcm_aggregate() holds a minimal PCI0 vote in the RPMh AMC and wake sets (QCOM_ICC_BUCKET_AMC and QCOM_ICC_BUCKET_WAKE) while leaving QCOM_ICC_BUCKET_SLEEP at zero, preventing wake resets without blocking DDR low-power or AOSD and eliminating the userspace debugfs stopgap.
+---
+ drivers/interconnect/qcom/sc8280xp.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/interconnect/qcom/sc8280xp.c b/drivers/interconnect/qcom/sc8280xp.c
+index 15e284fcd..8f143bb2e 100644
+--- a/drivers/interconnect/qcom/sc8280xp.c
++++ b/drivers/interconnect/qcom/sc8280xp.c
+@@ -2141,6 +2141,7 @@ static struct qcom_icc_bcm bcm_nsb1 = {
+ 
+ static struct qcom_icc_bcm bcm_pci0 = {
+ 	.name = "PCI0",
++	.keepalive = true,
+ 	.num_nodes = 1,
+ 	.nodes = { &qns_pcie_gem_noc },
+ };
+-- 
+2.47.3
+

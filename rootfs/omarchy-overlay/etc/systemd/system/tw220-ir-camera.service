@@ -1,0 +1,12 @@
+[Unit]
+Description=Configure TW220 OV9234 IR camera media pipeline
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/tw220-ir-camera prepare
+
+[Install]
+WantedBy=multi-user.target

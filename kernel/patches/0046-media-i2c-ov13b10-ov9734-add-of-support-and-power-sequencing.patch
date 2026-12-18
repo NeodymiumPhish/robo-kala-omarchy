@@ -1,0 +1,412 @@
+From 48bbbec69a7644ba47675480126f636261931711 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 16:06:26 -0500
+Subject: [PATCH 46/48] media: i2c: ov13b10/ov9734: add OF support, power
+ sequencing, and ov9234 mono variant
+
+---
+ drivers/media/i2c/ov13b10.c |  42 ++++++++---
+ drivers/media/i2c/ov9734.c  | 140 +++++++++++++++++++++++++++++++++---
+ 2 files changed, 165 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/media/i2c/ov13b10.c b/drivers/media/i2c/ov13b10.c
+index f639a70f6..af2a87bd3 100644
+--- a/drivers/media/i2c/ov13b10.c
++++ b/drivers/media/i2c/ov13b10.c
+@@ -6,6 +6,7 @@
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
+@@ -717,6 +718,7 @@ struct ov13b10 {
+ 	struct clk *img_clk;
+ 	struct regulator_bulk_data supplies[ARRAY_SIZE(ov13b10_supply_names)];
+ 	struct gpio_desc *reset;
++	struct gpio_desc *pwdn;
+ 
+ 	/* V4L2 Controls */
+ 	struct v4l2_ctrl *link_freq;
+@@ -1201,12 +1203,14 @@ static int ov13b10_power_off(struct device *dev)
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct ov13b10 *ov13b10 = to_ov13b10(sd);
+ 
++	clk_disable_unprepare(ov13b10->img_clk);
++	usleep_range(5000, 5500);
++	gpiod_set_value_cansleep(ov13b10->pwdn, 1);
++	usleep_range(1000, 1500);
+ 	gpiod_set_value_cansleep(ov13b10->reset, 1);
+ 	regulator_bulk_disable(ARRAY_SIZE(ov13b10_supply_names),
+ 			       ov13b10->supplies);
+ 
+-	clk_disable_unprepare(ov13b10->img_clk);
+-
+ 	return 0;
+ }
+ 
+@@ -1216,23 +1220,31 @@ static int ov13b10_power_on(struct device *dev)
+ 	struct ov13b10 *ov13b10 = to_ov13b10(sd);
+ 	int ret;
+ 
+-	ret = clk_prepare_enable(ov13b10->img_clk);
+-	if (ret < 0) {
+-		dev_err(dev, "failed to enable imaging clock: %d", ret);
+-		return ret;
+-	}
++	gpiod_set_value_cansleep(ov13b10->pwdn, 1);
++	gpiod_set_value_cansleep(ov13b10->reset, 1);
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(ov13b10_supply_names),
+ 				    ov13b10->supplies);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to enable regulators\n");
+-		clk_disable_unprepare(ov13b10->img_clk);
+ 		return ret;
+ 	}
+ 
+ 	gpiod_set_value_cansleep(ov13b10->reset, 0);
++	gpiod_set_value_cansleep(ov13b10->pwdn, 0);
+ 	/* 5ms to wait ready after XSHUTDN assert */
+ 	usleep_range(5000, 5500);
+ 
++	ret = clk_prepare_enable(ov13b10->img_clk);
++	if (ret < 0) {
++		dev_err(dev, "failed to enable imaging clock: %d", ret);
++		gpiod_set_value_cansleep(ov13b10->pwdn, 1);
++		gpiod_set_value_cansleep(ov13b10->reset, 1);
++		regulator_bulk_disable(ARRAY_SIZE(ov13b10_supply_names),
++				       ov13b10->supplies);
++		return ret;
++	}
++	usleep_range(5000, 5500);
++
+ 	return 0;
+ }
+ 
+@@ -1486,11 +1498,18 @@ static int ov13b10_get_pm_resources(struct ov13b10 *ov13b)
+ 		return dev_err_probe(ov13b->dev, PTR_ERR(ov13b->reset),
+ 				     "failed to get reset gpio\n");
+ 
++	ov13b->pwdn = devm_gpiod_get_optional(ov13b->dev, "pwdn",
++					      GPIOD_OUT_HIGH);
++	if (IS_ERR(ov13b->pwdn))
++		return dev_err_probe(ov13b->dev, PTR_ERR(ov13b->pwdn),
++				     "failed to get pwdn gpio\n");
++
+ 	ov13b->img_clk = devm_v4l2_sensor_clk_get(ov13b->dev, NULL);
+ 	if (IS_ERR(ov13b->img_clk))
+ 		return dev_err_probe(ov13b->dev, PTR_ERR(ov13b->img_clk),
+ 				     "failed to get imaging clock\n");
+ 
++	clk_set_rate(ov13b->img_clk, OV13B10_EXT_CLK);
+ 	freq = clk_get_rate(ov13b->img_clk);
+ 	if (freq != OV13B10_EXT_CLK)
+ 		return dev_err_probe(ov13b->dev, -EINVAL,
+@@ -1706,11 +1725,18 @@ static const struct acpi_device_id ov13b10_acpi_ids[] = {
+ MODULE_DEVICE_TABLE(acpi, ov13b10_acpi_ids);
+ #endif
+ 
++static const struct of_device_id ov13b10_of_match[] = {
++	{ .compatible = "ovti,ov13b10" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ov13b10_of_match);
++
+ static struct i2c_driver ov13b10_i2c_driver = {
+ 	.driver = {
+ 		.name = "ov13b10",
+ 		.pm = pm_ptr(&ov13b10_pm_ops),
+ 		.acpi_match_table = ACPI_PTR(ov13b10_acpi_ids),
++		.of_match_table = ov13b10_of_match,
+ 	},
+ 	.probe = ov13b10_probe,
+ 	.remove = ov13b10_remove,
+diff --git a/drivers/media/i2c/ov9734.c b/drivers/media/i2c/ov9734.c
+index ea6248cf3..3563b2f6a 100644
+--- a/drivers/media/i2c/ov9734.c
++++ b/drivers/media/i2c/ov9734.c
+@@ -4,9 +4,14 @@
+ #include <linux/acpi.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pm_runtime.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
+ #include <linux/unaligned.h>
+ 
+ #include <media/v4l2-ctrls.h>
+@@ -322,9 +327,18 @@ static const struct ov9734_mode supported_modes[] = {
+ 	},
+ };
+ 
++static const char * const ov9734_supply_names[] = {
++	"dovdd",
++	"avdd",
++	"dvdd",
++};
++
+ struct ov9734 {
+ 	struct device *dev;
+ 	struct clk *clk;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(ov9734_supply_names)];
++	struct gpio_desc *reset;
++	u32 mbus_code;
+ 
+ 	struct v4l2_subdev sd;
+ 	struct media_pad pad;
+@@ -602,12 +616,13 @@ static int ov9734_init_controls(struct ov9734 *ov9734)
+ 	return 0;
+ }
+ 
+-static void ov9734_update_pad_format(const struct ov9734_mode *mode,
++static void ov9734_update_pad_format(const struct ov9734 *ov9734,
++				     const struct ov9734_mode *mode,
+ 				     struct v4l2_mbus_framefmt *fmt)
+ {
+ 	fmt->width = mode->width;
+ 	fmt->height = mode->height;
+-	fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	fmt->code = ov9734->mbus_code;
+ 	fmt->field = V4L2_FIELD_NONE;
+ }
+ 
+@@ -695,7 +710,7 @@ static int ov9734_set_format(struct v4l2_subdev *sd,
+ 				      fmt->format.height);
+ 
+ 	mutex_lock(&ov9734->mutex);
+-	ov9734_update_pad_format(mode, &fmt->format);
++	ov9734_update_pad_format(ov9734, mode, &fmt->format);
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
+ 		*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
+ 	} else {
+@@ -733,7 +748,7 @@ static int ov9734_get_format(struct v4l2_subdev *sd,
+ 		fmt->format = *v4l2_subdev_state_get_format(sd_state,
+ 							    fmt->pad);
+ 	else
+-		ov9734_update_pad_format(ov9734->cur_mode, &fmt->format);
++		ov9734_update_pad_format(ov9734, ov9734->cur_mode, &fmt->format);
+ 
+ 	mutex_unlock(&ov9734->mutex);
+ 
+@@ -744,10 +759,12 @@ static int ov9734_enum_mbus_code(struct v4l2_subdev *sd,
+ 				 struct v4l2_subdev_state *sd_state,
+ 				 struct v4l2_subdev_mbus_code_enum *code)
+ {
++	struct ov9734 *ov9734 = to_ov9734(sd);
++
+ 	if (code->index > 0)
+ 		return -EINVAL;
+ 
+-	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	code->code = ov9734->mbus_code;
+ 
+ 	return 0;
+ }
+@@ -756,10 +773,12 @@ static int ov9734_enum_frame_size(struct v4l2_subdev *sd,
+ 				  struct v4l2_subdev_state *sd_state,
+ 				  struct v4l2_subdev_frame_size_enum *fse)
+ {
++	struct ov9734 *ov9734 = to_ov9734(sd);
++
+ 	if (fse->index >= ARRAY_SIZE(supported_modes))
+ 		return -EINVAL;
+ 
+-	if (fse->code != MEDIA_BUS_FMT_SGRBG10_1X10)
++	if (fse->code != ov9734->mbus_code)
+ 		return -EINVAL;
+ 
+ 	fse->min_width = supported_modes[fse->index].width;
+@@ -775,7 +794,7 @@ static int ov9734_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ 	struct ov9734 *ov9734 = to_ov9734(sd);
+ 
+ 	mutex_lock(&ov9734->mutex);
+-	ov9734_update_pad_format(&supported_modes[0],
++	ov9734_update_pad_format(ov9734, &supported_modes[0],
+ 				 v4l2_subdev_state_get_format(fh->state, 0));
+ 	mutex_unlock(&ov9734->mutex);
+ 
+@@ -873,6 +892,64 @@ static int ov9734_check_hwcfg(struct device *dev)
+ 	return ret;
+ }
+ 
++static int ov9734_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct ov9734 *ov9734 = to_ov9734(sd);
++
++	clk_disable_unprepare(ov9734->clk);
++	usleep_range(5000, 5500);
++	gpiod_set_value_cansleep(ov9734->reset, 1);
++	usleep_range(1000, 1500);
++	regulator_bulk_disable(ARRAY_SIZE(ov9734_supply_names),
++			       ov9734->supplies);
++
++	return 0;
++}
++
++static int ov9734_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct ov9734 *ov9734 = to_ov9734(sd);
++	int ret;
++
++	gpiod_set_value_cansleep(ov9734->reset, 1);
++	ret = regulator_bulk_enable(ARRAY_SIZE(ov9734_supply_names),
++				    ov9734->supplies);
++	if (ret < 0) {
++		dev_err(dev, "failed to enable regulators: %d\n", ret);
++		return ret;
++	}
++
++	gpiod_set_value_cansleep(ov9734->reset, 0);
++	usleep_range(5000, 5500);
++
++	ret = clk_prepare_enable(ov9734->clk);
++	if (ret < 0) {
++		dev_err(dev, "failed to enable clock: %d\n", ret);
++		gpiod_set_value_cansleep(ov9734->reset, 1);
++		regulator_bulk_disable(ARRAY_SIZE(ov9734_supply_names),
++				       ov9734->supplies);
++		return ret;
++	}
++	usleep_range(1000, 1500);
++
++	return 0;
++}
++
++static int ov9734_suspend(struct device *dev)
++{
++	return ov9734_power_off(dev);
++}
++
++static int ov9734_resume(struct device *dev)
++{
++	return ov9734_power_on(dev);
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(ov9734_pm_ops, ov9734_suspend,
++				 ov9734_resume, NULL);
++
+ static void ov9734_remove(struct i2c_client *client)
+ {
+ 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+@@ -882,6 +959,8 @@ static void ov9734_remove(struct i2c_client *client)
+ 	media_entity_cleanup(&sd->entity);
+ 	v4l2_ctrl_handler_free(sd->ctrl_handler);
+ 	pm_runtime_disable(ov9734->dev);
++	if (!pm_runtime_status_suspended(ov9734->dev))
++		ov9734_power_off(ov9734->dev);
+ 	pm_runtime_set_suspended(ov9734->dev);
+ 	mutex_destroy(&ov9734->mutex);
+ }
+@@ -904,12 +983,32 @@ static int ov9734_probe(struct i2c_client *client)
+ 		return -ENOMEM;
+ 
+ 	ov9734->dev = &client->dev;
++	ov9734->mbus_code = (uintptr_t)device_get_match_data(ov9734->dev);
++	if (!ov9734->mbus_code)
++		ov9734->mbus_code = MEDIA_BUS_FMT_SGRBG10_1X10;
++
++	ov9734->reset = devm_gpiod_get_optional(ov9734->dev, "reset",
++					       GPIOD_OUT_HIGH);
++	if (IS_ERR(ov9734->reset))
++		return dev_err_probe(ov9734->dev, PTR_ERR(ov9734->reset),
++				     "failed to get reset gpio\n");
++
++	for (unsigned int i = 0; i < ARRAY_SIZE(ov9734_supply_names); i++)
++		ov9734->supplies[i].supply = ov9734_supply_names[i];
++
++	ret = devm_regulator_bulk_get(ov9734->dev,
++				      ARRAY_SIZE(ov9734_supply_names),
++				      ov9734->supplies);
++	if (ret)
++		return dev_err_probe(ov9734->dev, ret,
++				     "failed to get regulators\n");
+ 
+ 	ov9734->clk = devm_v4l2_sensor_clk_get(ov9734->dev, NULL);
+ 	if (IS_ERR(ov9734->clk))
+ 		return dev_err_probe(ov9734->dev, PTR_ERR(ov9734->clk),
+ 				     "failed to get clock\n");
+ 
++	clk_set_rate(ov9734->clk, OV9734_MCLK);
+ 	freq = clk_get_rate(ov9734->clk);
+ 	if (freq != OV9734_MCLK)
+ 		return dev_err_probe(ov9734->dev, -EINVAL,
+@@ -917,10 +1016,15 @@ static int ov9734_probe(struct i2c_client *client)
+ 				     freq);
+ 
+ 	v4l2_i2c_subdev_init(&ov9734->sd, client, &ov9734_subdev_ops);
++
++	ret = ov9734_power_on(ov9734->dev);
++	if (ret)
++		return ret;
++
+ 	ret = ov9734_identify_module(ov9734);
+ 	if (ret) {
+ 		dev_err(ov9734->dev, "failed to find sensor: %d", ret);
+-		return ret;
++		goto probe_error_power_off;
+ 	}
+ 
+ 	mutex_init(&ov9734->mutex);
+@@ -943,7 +1047,7 @@ static int ov9734_probe(struct i2c_client *client)
+ 	}
+ 
+ 	/*
+-	 * Device is already turned on by i2c-core with ACPI domain PM.
++	 * Device is already turned on above (or by i2c-core with ACPI domain PM).
+ 	 * Enable runtime PM and turn off the device.
+ 	 */
+ 	pm_runtime_set_active(ov9734->dev);
+@@ -961,13 +1065,22 @@ static int ov9734_probe(struct i2c_client *client)
+ 
+ probe_error_media_entity_cleanup_pm:
+ 	pm_runtime_disable(ov9734->dev);
++	if (!pm_runtime_status_suspended(ov9734->dev))
++		ov9734_power_off(ov9734->dev);
+ 	pm_runtime_set_suspended(ov9734->dev);
+ 	media_entity_cleanup(&ov9734->sd.entity);
++	v4l2_ctrl_handler_free(ov9734->sd.ctrl_handler);
++	mutex_destroy(&ov9734->mutex);
++
++	return ret;
+ 
+ probe_error_v4l2_ctrl_handler_free:
+ 	v4l2_ctrl_handler_free(ov9734->sd.ctrl_handler);
+ 	mutex_destroy(&ov9734->mutex);
+ 
++probe_error_power_off:
++	ov9734_power_off(ov9734->dev);
++
+ 	return ret;
+ }
+ 
+@@ -978,10 +1091,19 @@ static const struct acpi_device_id ov9734_acpi_ids[] = {
+ 
+ MODULE_DEVICE_TABLE(acpi, ov9734_acpi_ids);
+ 
++static const struct of_device_id ov9734_of_match[] = {
++	{ .compatible = "ovti,ov9734", .data = (void *)MEDIA_BUS_FMT_SGRBG10_1X10 },
++	{ .compatible = "ovti,ov9234", .data = (void *)MEDIA_BUS_FMT_Y10_1X10 },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ov9734_of_match);
++
+ static struct i2c_driver ov9734_i2c_driver = {
+ 	.driver = {
+ 		.name = "ov9734",
++		.pm = pm_ptr(&ov9734_pm_ops),
+ 		.acpi_match_table = ov9734_acpi_ids,
++		.of_match_table = ov9734_of_match,
+ 	},
+ 	.probe = ov9734_probe,
+ 	.remove = ov9734_remove,
+-- 
+2.47.3
+

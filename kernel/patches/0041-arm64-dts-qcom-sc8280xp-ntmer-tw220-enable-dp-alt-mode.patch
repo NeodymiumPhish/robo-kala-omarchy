@@ -1,0 +1,81 @@
+From 4b468f2ba7940a93d98e2345fdaaeb2673891f40 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 13:07:15 -0500
+Subject: [PATCH] arm64: dts: qcom: sc8280xp-ntmer-tw220: enable USB-C DP Alt
+ Mode mux and 4-lane DP
+
+Backport USB-C DisplayPort Alt Mode fixes from upstream miasvanklei/robo-kala-ntmer-tw220 commits 4529922 and 7d79650: add mode-switch on usb_0_qmpphy/usb_1_qmpphy so qmp-combo registers as a Type-C mode mux, drive SBU mux control-pins gpio167/gpio50 high, and advertise 4 DP data-lanes plus RBR-HBR3 link-frequencies.
+---
+ .../boot/dts/qcom/sc8280xp-ntmer-tw220.dts    | 24 +++++++++++++++++--
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+index 40430149b..715b2c2ba 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+@@ -711,7 +711,8 @@ &mdss0_dp0 {
+ };
+ 
+ &mdss0_dp0_out {
+-	data-lanes = <0 1>;
++	data-lanes = <0 1 2 3>;
++	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+ 	remote-endpoint = <&usb_0_qmpphy_dp_in>;
+ };
+ 
+@@ -720,7 +721,8 @@ &mdss0_dp1 {
+ };
+ 
+ &mdss0_dp1_out {
+-	data-lanes = <0 1>;
++	data-lanes = <0 1 2 3>;
++	link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000 8100000000>;
+ 	remote-endpoint = <&usb_1_qmpphy_dp_in>;
+ };
+ 
+@@ -1170,6 +1172,7 @@ &usb_0_qmpphy {
+ 	vdda-phy-supply = <&vreg_l9d>;
+ 	vdda-pll-supply = <&vreg_l4d>;
+ 
++	mode-switch;
+ 	orientation-switch;
+ 
+ 	status = "okay";
+@@ -1207,6 +1210,7 @@ &usb_1_qmpphy {
+ 	vdda-phy-supply = <&vreg_l4b>;
+ 	vdda-pll-supply = <&vreg_l3b>;
+ 
++	mode-switch;
+ 	orientation-switch;
+ 
+ 	status = "okay";
+@@ -1539,6 +1543,14 @@ tx-pins {
+ 	};
+ 
+ 	usb0_sbu_default: usb0-sbu-state {
++		control-pins {
++			pins = "gpio167";
++			function = "gpio";
++			bias-pull-up;
++			drive-strength = <2>;
++			output-high;
++		};
++
+ 		oe-n-pins {
+ 			pins = "gpio101";
+ 			function = "gpio";
+@@ -1556,6 +1568,14 @@ sel-pins {
+ 	};
+ 
+ 	usb1_sbu_default: usb1-sbu-state {
++		control-pins {
++			pins = "gpio50";
++			function = "gpio";
++			bias-pull-up;
++			drive-strength = <2>;
++			output-high;
++		};
++
+ 		oe-n-pins {
+ 			pins = "gpio48";
+ 			function = "gpio";

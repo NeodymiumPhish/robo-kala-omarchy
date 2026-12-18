@@ -1,0 +1,45 @@
+From e6e1525f47cd301b3d7b1b5854a84d0f96bf0ec8 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Fri, 18 Dec 2026 09:06:09 -0500
+Subject: [PATCH] ASoC: qcom: sc8280xp: raise TW220 WSA8830 volume limit for
+ DSP-protected speakers
+
+---
+ sound/soc/qcom/sc8280xp.c | 21 +++++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 874b4a19c..d305350f7 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -248,10 +248,23 @@ static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
+ 		 * to reduce the risk of speaker damage until we have active
+ 		 * speaker protection in place.
+ 		 */
+-		snd_soc_limit_volume(card, "WSA_RX0 Digital Volume", 81);
+-		snd_soc_limit_volume(card, "WSA_RX1 Digital Volume", 81);
+-		snd_soc_limit_volume(card, "SpkrLeft PA Volume", 17);
+-		snd_soc_limit_volume(card, "SpkrRight PA Volume", 17);
++		if (of_machine_is_compatible("ntmer,tw220")) {
++			/*
++			 * TW220 runs userspace speaker protection (140 Hz LR4 HPF +
++			 * -1.0 dBFS lookahead limiter via omarchy-speaker-tuning);
++			 * allow 0 dB digital (84) and up to +9 dB PA (23, 9 dB below
++			 * WSA8830 +18 dB max). UCM defaults PA to 21 (+6 dB).
++			 */
++			snd_soc_limit_volume(card, "WSA_RX0 Digital Volume", 84);
++			snd_soc_limit_volume(card, "WSA_RX1 Digital Volume", 84);
++			snd_soc_limit_volume(card, "SpkrLeft PA Volume", 23);
++			snd_soc_limit_volume(card, "SpkrRight PA Volume", 23);
++		} else {
++			snd_soc_limit_volume(card, "WSA_RX0 Digital Volume", 81);
++			snd_soc_limit_volume(card, "WSA_RX1 Digital Volume", 81);
++			snd_soc_limit_volume(card, "SpkrLeft PA Volume", 17);
++			snd_soc_limit_volume(card, "SpkrRight PA Volume", 17);
++		}
+ 		break;
+ 	case DISPLAY_PORT_RX_0:
+ 		/* DISPLAY_PORT dai ids are not contiguous */
+-- 
+2.47.3
+

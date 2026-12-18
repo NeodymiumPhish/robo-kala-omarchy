@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * DRAFT internal-display fragment for sc8280xp-ntmer-tw220.dts.
+ *
+ * Targets a kernel whose sc8280xp.dtsi already has mdss0_dsi0/1 and
+ * mdss0_dsi0/1_phy (upstream commit 2f4c5dea9a28, merged for 7.1), so the
+ * out-of-tree display/sc820xcp-describe-dsi-controller.patch is NOT needed.
+ *
+ * Every value below comes from the TW220 firmware unless marked TODO:
+ *   - reset GPIO 109        : \_SB.GPU0._CRS GpioIo pin 0x6D (DSI_PANEL_RESET)
+ *   - TLMM 55 / TLMM 25     : display PEP power-up sequence (aeob
+ *                             qcdxkmext8280_QRD_part2), 55 then 15 ms, 25 then 5 ms
+ *   - LDO2B 1.8 V           : PMICVREGVOTE PPP_RESOURCE_ID_LDO2_B 1800000 uV
+ *   - LDO3B 1.2 V           : PMICVREGVOTE PPP_RESOURCE_ID_LDO3_B 1200000 uV (DSI vdda)
+ *   - LDO6B 0.88 V          : PMICVREGVOTE PPP_RESOURCE_ID_LDO6_B  880000 uV (DSI PHY vdds)
+ *   - dual DSI, 4 lanes each: <DSIControllerMapping>00 01</..>, <DSILanes>4
+ *
+ * Include it from sc8280xp-ntmer-tw220.dts after the regulators, or paste it in.
+ */
+
+/ {
+	/* TLMM 55: first panel rail in the Windows power-up sequence. */
+	vreg_panel_avdd: regulator-panel-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "panel_avdd";
+		/* TODO: real voltage unknown (fixed regulator, value is informational) */
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+
+		gpio = <&tlmm 55 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+
+		pinctrl-0 = <&panel_avdd_en>;
+		pinctrl-names = "default";
+
+		/* UEFI leaves the panel on; keep it on until the panel driver takes over. */
+		regulator-boot-on;
+	};
+
+	/* TLMM 25: second panel rail. */
+	vreg_panel_avee: regulator-panel-avee {
+		compatible = "regulator-fixed";
+		regulator-name = "panel_avee";
+		/* TODO: real voltage unknown */
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+
+		gpio = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+
+		pinctrl-0 = <&panel_avee_en>;
+		pinctrl-names = "default";
+
+		regulator-boot-on;
+	};
+
+	/*
+	 * PMC8280_1 GPIO 8 and 9 (Windows indices 7 and 8) are also toggled by
+	 * the Windows display power sequence. The repo's draft driver calls them
+	 * "blen"/"blreg". They look like leftovers from the Qualcomm QRD eDP
+	 * backlight config (the AEOB file is literally "..._QRD"), and an AMOLED
+	 * panel has no backlight rail. Step 1 of bring-up: leave them alone and
+	 * see if the panel lights. If it does not, the step-2 experiment is
+	 * below (disabled).
+	 */
+	vreg_panel_aux: regulator-panel-aux {
+		compatible = "regulator-fixed";
+		regulator-name = "panel_aux_pmic_gpio9";
+		gpio = <&pmc8280_1_gpios 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+		regulator-always-on;
+
+		status = "disabled";
+	};
+};
+
+&apps_rsc {
+	regulators-0 {
+		/* Panel VDDIO. Missing from the current TW220 DTS. */
+		vreg_l2b: ldo2 {
+			regulator-name = "vreg_l2b";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-boot-on;
+		};
+	};
+};
+
+&mdss0 {
+	status = "okay";
+};
+
+&mdss0_dsi0 {
+	vdda-supply = <&vreg_l3b>;
+
+	qcom,dual-dsi-mode;
+	qcom,master-dsi;
+	qcom,sync-dual-dsi;
+
+	status = "okay";
+
+	panel: panel@0 {
+		compatible = "ntmer,tw220-sharp-rm69380", "raydium,rm69380";
+		reg = <0>;
+
+		reset-gpios = <&tlmm 109 GPIO_ACTIVE_LOW>;
+
+		vddio-supply = <&vreg_l2b>;
+		avdd-supply = <&vreg_panel_avdd>;
+		avee-supply = <&vreg_panel_avee>;
+
+		pinctrl-0 = <&disp_reset_n>;
+		pinctrl-names = "default";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+
+				panel_in_0: endpoint {
+					remote-endpoint = <&mdss0_dsi0_out>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+
+				panel_in_1: endpoint {
+					remote-endpoint = <&mdss0_dsi1_out>;
+				};
+			};
+		};
+	};
+};
+
+&mdss0_dsi0_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in_0>;
+};
+
+&mdss0_dsi0_phy {
+	vdds-supply = <&vreg_l6b>;
+
+	status = "okay";
+};
+
+&mdss0_dsi1 {
+	vdda-supply = <&vreg_l3b>;
+
+	qcom,dual-dsi-mode;
+	qcom,sync-dual-dsi;
+
+	/* DSI1 is the slave: both links are clocked from the DSI0 PLL. */
+	assigned-clock-parents = <&mdss0_dsi0_phy DSI_BYTE_PLL_CLK>,
+				 <&mdss0_dsi0_phy DSI_PIXEL_PLL_CLK>;
+
+	status = "okay";
+};
+
+&mdss0_dsi1_out {
+	data-lanes = <0 1 2 3>;
+	remote-endpoint = <&panel_in_1>;
+};
+
+&mdss0_dsi1_phy {
+	vdds-supply = <&vreg_l6b>;
+
+	status = "okay";
+};
+
+&tlmm {
+	disp_reset_n: disp-reset-n-state {
+		pins = "gpio109";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	panel_avdd_en: panel-avdd-en-state {
+		pins = "gpio55";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	panel_avee_en: panel-avee-en-state {
+		pins = "gpio25";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};

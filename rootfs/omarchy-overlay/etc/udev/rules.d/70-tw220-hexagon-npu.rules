@@ -1,0 +1,2 @@
+KERNEL=="fastrpc-cdsp", TAG+="uaccess"
+SUBSYSTEM=="dma_heap", KERNEL=="system", TAG+="uaccess"

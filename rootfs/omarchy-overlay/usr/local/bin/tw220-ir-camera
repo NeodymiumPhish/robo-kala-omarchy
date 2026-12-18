@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Configure the TW220 qcom-camss media pipeline for OV9234 IR face unlock.
+# Called at boot by tw220-ir-camera.service and before every omaface@.service run.
+set -euo pipefail
+
+MEDIA=${TW220_IR_MEDIA:-/dev/media/by-path/platform-ac5a000.camss-media-controller}
+VIDEO=${TW220_IR_VIDEO:-/dev/v4l/by-path/platform-ac5a000.camss-video-index0}
+GAIN=${TW220_IR_GAIN:-128}
+[ -e "$MEDIA" ] || MEDIA=/dev/media0
+[ -e "$VIDEO" ] || VIDEO=/dev/video2
+
+find_entity() {
+	local prefix=$1
+	media-ctl -d "$MEDIA" -p | awk -v pfx="$prefix " '
+		/^- entity [0-9]+: / {
+			name = $0
+			sub(/^- entity [0-9]+: /, "", name)
+			sub(/ \(.*/, "", name)
+			if (index(name, pfx) == 1) {
+				print name
+				exit
+			}
+		}'
+}
+
+subdev_node() {
+	local entity=$1 node=""
+	[ -n "$entity" ] || return 0
+	node=$(media-ctl -d "$MEDIA" -e "$entity" 2>/dev/null || true)
+	if [ -n "$node" ] && [ -e "$node" ]; then
+		printf '%s\n' "$node"
+	fi
+}
+
+prepare() {
+	[ -e "$MEDIA" ] || { echo "tw220-ir-camera: media device missing: $MEDIA" >&2; exit 1; }
+	[ -e "$VIDEO" ] || { echo "tw220-ir-camera: video device missing: $VIDEO" >&2; exit 1; }
+
+	# Dynamic CCI I2C bus numbers vary across boots/distros (e.g. "ov9734 2-0036" vs "3-0036").
+	# Wait briefly at boot in case CCI sensor probing finishes asynchronously.
+	local ov9734="" gc5035="" i
+	for i in 1 2 3 4 5 6 7 8 9 10; do
+		ov9734=$(find_entity ov9734)
+		[ -n "$ov9734" ] && break
+		sleep 0.5
+	done
+	[ -n "$ov9734" ] || { echo "tw220-ir-camera: ov9734 sensor entity not found in $MEDIA" >&2; exit 1; }
+	gc5035=$(find_entity gc5035)
+
+	# Reset all media links first so stale routes left by libcamera on
+	# msm_csid0 or msm_vfe0_rdi0 never cause -EBUSY when preparing IR capture.
+	media-ctl -d "$MEDIA" -r 2>/dev/null || true
+
+	# ov9234 shares msm_csiphy3 with the front RGB sensor gc5035; unlink gc5035 first.
+	if [ -n "$gc5035" ]; then
+		media-ctl -d "$MEDIA" -l "\"$gc5035\":0->\"msm_csiphy3\":0[0]" 2>/dev/null || true
+	fi
+
+	# Enable pipeline: ov9734 -> msm_csiphy3 -> msm_csid0 -> msm_vfe0_rdi0 (-> msm_vfe0_video0)
+	media-ctl -d "$MEDIA" -l "\"$ov9734\":0->\"msm_csiphy3\":0[1]"
+	media-ctl -d "$MEDIA" -l '"msm_csiphy3":1->"msm_csid0":0[1]'
+	media-ctl -d "$MEDIA" -l '"msm_csid0":1->"msm_vfe0_rdi0":0[1]'
+
+	# Propagate 10-bit monochrome 1296x734 into CSID0, where kernel patch 0049
+	# unpacks Y10_1X10 -> Y16_1X16 (PLAIN16 MSB) for VFE0 RDI0 -> V4L2 Y16.
+	media-ctl -d "$MEDIA" -V "\"$ov9734\":0[fmt:Y10_1X10/1296x734]"
+	media-ctl -d "$MEDIA" -V '"msm_csiphy3":0[fmt:Y10_1X10/1296x734]'
+	media-ctl -d "$MEDIA" -V '"msm_csiphy3":1[fmt:Y10_1X10/1296x734]'
+	media-ctl -d "$MEDIA" -V '"msm_csid0":0[fmt:Y10_1X10/1296x734]'
+	media-ctl -d "$MEDIA" -V '"msm_csid0":1[fmt:Y16_1X16/1296x734]'
+	media-ctl -d "$MEDIA" -V '"msm_vfe0_rdi0":0[fmt:Y16_1X16/1296x734]'
+	media-ctl -d "$MEDIA" -V '"msm_vfe0_rdi0":1[fmt:Y16_1X16/1296x734]'
+
+	# ov9734 has no hardware AEC/AGC and defaults to minimum 1x gain (16).
+	# Set a sane default analogue gain (1/16x units, range 16..248) for IR face unlock.
+	local ov9734_dev
+	ov9734_dev=$(subdev_node "$ov9734")
+	if [ -n "$ov9734_dev" ]; then
+		v4l2-ctl -d "$ov9734_dev" -c "analogue_gain=$GAIN" >/dev/null
+	fi
+
+	v4l2-ctl -d "$VIDEO" --set-fmt-video=width=1296,height=734,pixelformat='Y16 ' >/dev/null
+}
+
+status() {
+	local ov9734 ov9734_dev
+	echo "MEDIA=$MEDIA VIDEO=$VIDEO"
+	ov9734=$(find_entity ov9734)
+	ov9734_dev=$(subdev_node "$ov9734")
+	if [ -n "$ov9734_dev" ]; then
+		echo "SENSOR=$ov9734 ($ov9734_dev)"
+		v4l2-ctl -d "$ov9734_dev" --get-ctrl=analogue_gain,exposure
+	fi
+	v4l2-ctl -d "$VIDEO" --get-fmt-video
+	media-ctl -d "$MEDIA" -p | grep -A3 -E 'ov9734|gc5035|msm_csiphy3|msm_csid0|msm_vfe0_rdi0|msm_vfe0_video0'
+}
+
+case "${1:-prepare}" in
+prepare) prepare ;;
+status) status ;;
+*) echo "usage: tw220-ir-camera [prepare|status]" >&2; exit 2 ;;
+esac

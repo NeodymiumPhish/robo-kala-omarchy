@@ -1,0 +1,54 @@
+From 3725c7dd63f367cd39d16e12ddadd4c999ebdcd0 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Fri, 18 Dec 2026 14:44:42 -0500
+Subject: [PATCH] media: i2c: ov13b10: default binned modes to 30fps VTS and 1x
+ digital gain
+
+libcamera SoftwareIsp relies on the sensor default VBLANK for its exposure ceiling and does not override V4L2_CID_DIGITAL_GAIN. Defaulting the binned 2104x1560 and 2080x1170 modes to 60fps VTS and 2.5x digital gain starved exposure indoors and amplified sensor noise. Default those modes to OV13B10_VTS_30FPS (keeping vts_min at OV13B10_VTS_60FPS) and set OV13B10_DGTL_GAIN_DEFAULT to 1024 (1x).
+---
+ drivers/media/i2c/ov13b10.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/media/i2c/ov13b10.c b/drivers/media/i2c/ov13b10.c
+index af2a87bd3..4c5b822e0 100644
+--- a/drivers/media/i2c/ov13b10.c
++++ b/drivers/media/i2c/ov13b10.c
+@@ -56,7 +56,7 @@
+ 
+ #define OV13B10_DGTL_GAIN_MIN		1024	     /* Min = 1 X */
+ #define OV13B10_DGTL_GAIN_MAX		(4096 - 1)   /* Max = 4 X */
+-#define OV13B10_DGTL_GAIN_DEFAULT	2560	     /* Default gain = 2.5 X */
++#define OV13B10_DGTL_GAIN_DEFAULT	1024	     /* Default gain = 1 X */
+ #define OV13B10_DGTL_GAIN_STEP		1	     /* Each step = 1/1024 */
+ 
+ #define OV13B10_DGTL_GAIN_L_SHIFT	6
+@@ -649,7 +649,7 @@ static const struct ov13b10_mode supported_4_lanes_modes[] = {
+ 	{
+ 		.width = 2104,
+ 		.height = 1560,
+-		.vts_def = OV13B10_VTS_60FPS,
++		.vts_def = OV13B10_VTS_30FPS,
+ 		.vts_min = OV13B10_VTS_60FPS,
+ 		.ppl = 4704,
+ 		.reg_list = {
+@@ -661,7 +661,7 @@ static const struct ov13b10_mode supported_4_lanes_modes[] = {
+ 	{
+ 		.width = 2080,
+ 		.height = 1170,
+-		.vts_def = OV13B10_VTS_60FPS,
++		.vts_def = OV13B10_VTS_30FPS,
+ 		.vts_min = OV13B10_VTS_60FPS,
+ 		.ppl = 4704,
+ 		.reg_list = {
+@@ -689,7 +689,7 @@ static const struct ov13b10_mode supported_2_lanes_modes[] = {
+ 	{
+ 		.width = 2104,
+ 		.height = 1560,
+-		.vts_def = OV13B10_VTS_60FPS,
++		.vts_def = OV13B10_VTS_30FPS,
+ 		.vts_min = OV13B10_VTS_60FPS,
+ 		.link_freq_index = OV13B10_LINK_FREQ_INDEX_0,
+ 		.ppl = 2352,
+-- 
+2.47.3
+

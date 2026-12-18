@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omarchy
+
+[Action]
+Description = Apply TW220 monitor scale presets (1, 1.25, 1.33333, 1.6, 2)
+When = PostTransaction
+Exec = /usr/local/bin/tw220-apply-monitor-scales

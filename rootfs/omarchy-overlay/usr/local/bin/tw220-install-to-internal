@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Copy a running USB TW220 Omarchy install onto internal NVMe (PARTLABEL=tw220-linux)
+# and stage the internal UKI onto the shared internal ESP (/dev/nvme0n1p2).
+# Windows partitions and EFI\Microsoft / EFI\Boot are never modified.
+set -euo pipefail
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo: sudo tw220-install-to-internal" >&2; exit 1; }
+
+YES=0
+[ "${1:-}" = "--yes" ] && YES=1
+
+ROOT_SRC=$(findmnt -n -o SOURCE / || true)
+case "$ROOT_SRC" in
+/dev/nvme0n1*) echo "refusing: / is already on internal NVMe ($ROOT_SRC)" >&2; exit 1 ;;
+esac
+
+TARGET=/dev/disk/by-partlabel/tw220-linux
+[ -b "$TARGET" ] || { echo "missing internal target partition: $TARGET" >&2; exit 1; }
+TARGET_REAL=$(readlink -f "$TARGET")
+
+ESP=$(lsblk -nrpo NAME,PARTTYPE /dev/nvme0n1 | awk '$2=="c12a7328-f81f-11d2-ba4b-00a0c93bc93b"{print $1; exit}')
+[ -b "${ESP:-}" ] || ESP=/dev/nvme0n1p2
+[ -b "$ESP" ] || { echo "missing internal ESP partition on /dev/nvme0n1" >&2; exit 1; }
+
+UKI_SRC=$(ls -1 /usr/share/tw220/tw220-*-omarchy-internal.efi 2>/dev/null | head -n 1 || true)
+[ -f "$UKI_SRC" ] || { echo "missing internal UKI in /usr/share/tw220/" >&2; exit 1; }
+UKI_NAME=$(basename "$UKI_SRC")
+
+echo "Target root partition : $TARGET_REAL ($(lsblk -no SIZE "$TARGET_REAL"))"
+echo "Internal ESP          : $ESP ($(lsblk -no SIZE "$ESP"))"
+echo "Internal UKI          : $UKI_SRC ($(du -h "$UKI_SRC" | cut -f1))"
+echo
+echo "This will FORMAT $TARGET_REAL (ext4, label tw220-linux) and replace EFI\\Linux\\*.efi"
+echo "(backing up existing EFI\\Linux\\*.efi to /root/efi-backup-* on the new internal root)."
+if [ "$YES" != 1 ]; then
+	read -r -p "Type YES to continue: " confirm
+	[ "$confirm" = "YES" ] || { echo "aborted"; exit 1; }
+fi
+
+MNT_ROOT=$(mktemp -d /mnt/tw220-internal.XXXXXX)
+MNT_ESP=$(mktemp -d /mnt/tw220-esp.XXXXXX)
+cleanup() {
+	umount "$MNT_ESP" 2>/dev/null || true
+	umount "$MNT_ROOT" 2>/dev/null || true
+	rmdir "$MNT_ESP" "$MNT_ROOT" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+umount "$TARGET_REAL" 2>/dev/null || true
+echo "==> Formatting $TARGET_REAL"
+mkfs.ext4 -F -L tw220-linux "$TARGET_REAL"
+
+echo "==> Copying root filesystem to internal NVMe"
+mount "$TARGET_REAL" "$MNT_ROOT"
+rsync -aHAX --info=progress2 \
+	--exclude='/dev/*' \
+	--exclude='/proc/*' \
+	--exclude='/sys/*' \
+	--exclude='/tmp/*' \
+	--exclude='/run/*' \
+	--exclude='/mnt/*' \
+	--exclude='/media/*' \
+	--exclude='/lost+found' \
+	--exclude='/efi/*' \
+	/ "$MNT_ROOT/"
+mkdir -p "$MNT_ROOT"/{dev,proc,sys,tmp,run,mnt,efi}
+chmod 1777 "$MNT_ROOT/tmp"
+
+ESP_UUID=$(blkid -s UUID -o value "$ESP")
+cat > "$MNT_ROOT/etc/fstab" <<EOF
+PARTLABEL=tw220-linux  /     ext4  rw,noatime  0 1
+UUID=$ESP_UUID         /efi  vfat  rw,noatime,umask=0077,nofail  0 2
+EOF
+
+echo "==> Installing $UKI_NAME onto internal ESP"
+mount "$ESP" "$MNT_ESP"
+if compgen -G "$MNT_ESP/EFI/Linux/*.efi" >/dev/null; then
+	BAK="$MNT_ROOT/root/efi-backup-$(date +%Y%m%d-%H%M%S)"
+	mkdir -p "$BAK"
+	cp -a "$MNT_ESP"/EFI/Linux/*.efi "$BAK/"
+	rm -f "$MNT_ESP"/EFI/Linux/*.efi
+fi
+mkdir -p "$MNT_ESP/EFI/Linux"
+cp "$UKI_SRC" "$MNT_ESP/EFI/Linux/$UKI_NAME"
+src_sha=$(sha256sum "$UKI_SRC" | cut -d' ' -f1)
+dst_sha=$(sha256sum "$MNT_ESP/EFI/Linux/$UKI_NAME" | cut -d' ' -f1)
+[ "$src_sha" = "$dst_sha" ] || { echo "UKI SHA256 mismatch!" >&2; exit 1; }
+
+df -h "$MNT_ESP"
+sync
+echo
+echo "Done. Reboot cleanly (sudo reboot), remove the USB drive, and select $UKI_NAME in systemd-boot."

@@ -1,0 +1,15 @@
+[Unit]
+Description=Server for FastRPC remote procedure calls from Qualcomm SDSP
+After=tw220-slpi.service
+Wants=tw220-slpi.service
+Before=iio-sensor-proxy.service
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/hexagonrpcd -f /dev/fastrpc-sdsp -d sdsp -s -R /usr/share/qcom/sc8280xp/Ntmer/tw220
+ExecStartPost=/bin/sleep 1
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

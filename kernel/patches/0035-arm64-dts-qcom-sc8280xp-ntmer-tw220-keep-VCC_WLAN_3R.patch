@@ -1,0 +1,41 @@
+From f065d32ff9697d95733212165a0feee9ccd4be26 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Wed, 16 Dec 2026 22:56:19 -0500
+Subject: [PATCH] arm64: dts: qcom: sc8280xp-ntmer-tw220: keep VCC_WLAN_3R9
+ always on
+
+VCC_WLAN_3R9 feeds the WCN6855 (Wi-Fi and Bluetooth), but its only
+consumer is the PCIe controller's vddpe-3v3. While the WCN power sequencer
+and pci-pwrctrl-pwrseq are not bound yet, each deferred qcom-pcie probe
+enables the rail and disables it again. On about 1 boot in 8 the chip then
+came up unresponsive: "Device not found" on the 0006 link, and Bluetooth
+"Reading QCA version information failed (-110)".
+
+Keep the rail on. The PMU's enable GPIOs still power the chip down.
+---
+ arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+index 953e5ab47..40430149b 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+@@ -277,6 +277,15 @@ vreg_wlan: regulator-wlan {
+ 		pinctrl-names = "default";
+ 
+ 		regulator-boot-on;
++		/*
++		 * This rail feeds the whole WCN6855 (Wi-Fi and Bluetooth), but its
++		 * only consumer is the PCIe controller (vddpe-3v3). Every deferred
++		 * qcom-pcie probe, while the power sequencer is not bound yet,
++		 * switched it on and off again; on about 1 boot in 8 the chip then
++		 * came up dead (no PCIe link, Bluetooth timeouts). Keep it on: the
++		 * PMU's enable GPIOs still power the chip down.
++		 */
++		regulator-always-on;
+ 	};
+ 
+ 	reserved-memory {
+-- 
+2.47.3
+

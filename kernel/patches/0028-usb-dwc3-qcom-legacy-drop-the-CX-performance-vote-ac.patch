@@ -1,0 +1,70 @@
+From 74440c104d508386099b2bbe33e85e00e1833c73 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Wed, 16 Dec 2026 17:36:11 -0500
+Subject: [PATCH] usb: dwc3: qcom-legacy: drop the CX performance vote across
+ system suspend
+
+The glue node carries required-opps = <&rpmhpd_opp_nom>, which genpd turns
+into a default performance-state vote on CX at attach. genpd drops that vote
+only in its runtime-suspend path. In host mode dwc3 forbids runtime PM, so
+every controller is runtime-active at system suspend and CX is held at
+nominal for the whole of s2idle. rpmhpd's sleep corner for CX equals its
+active corner, so RPMh never lets CX collapse (qcom_stats cxsd stays 0).
+
+At glue system suspend the clocks and interconnect votes are already off
+and wakeup is handled by the PHY interrupts through the PDC, so drop the
+performance vote there and restore it from required-opps on resume.
+
+On the Ntmer TW220 all three controllers (MP with the keyboard cover, and
+both Type-C ports) held CX at 256 through suspend.
+---
+ drivers/usb/dwc3/dwc3-qcom-legacy.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+index 189f5447a..1179c909d 100644
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -16,6 +16,8 @@
+ #include <linux/interconnect.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_opp.h>
+ #include <linux/phy/phy.h>
+ #include <linux/usb/of.h>
+ #include <linux/reset.h>
+@@ -872,6 +874,16 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * The glue's required-opps vote (CX at nominal) is only dropped by
++	 * genpd on runtime suspend. A controller that is runtime-active at
++	 * system suspend (dwc3 forbids runtime PM in host mode) would keep CX
++	 * at nominal through system sleep and block CX collapse. Its clocks
++	 * and interconnect votes are off by now and wakeup goes through the
++	 * PHY interrupts, so drop the vote until resume.
++	 */
++	dev_pm_genpd_set_performance_state(dev, 0);
++
+ 	qcom->pm_suspended = true;
+ 
+ 	return 0;
+@@ -881,8 +893,13 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
+ {
+ 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
+ 	bool wakeup = device_may_wakeup(dev);
++	int pstate;
+ 	int ret;
+ 
++	pstate = of_get_required_opp_performance_state(dev->of_node, 0);
++	if (pstate > 0)
++		dev_pm_genpd_set_performance_state(dev, pstate);
++
+ 	ret = dwc3_qcom_resume(qcom, wakeup);
+ 	if (ret)
+ 		return ret;
+-- 
+2.47.3
+

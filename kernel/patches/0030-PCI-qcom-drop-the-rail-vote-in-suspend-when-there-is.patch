@@ -1,0 +1,84 @@
+From dc15d423f601eece78fc96354234c20091e74197 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 12:10:37 -0500
+Subject: [PATCH] PCI: qcom: drop the rail vote in suspend when there is no OPP
+ table
+
+qcom_pcie_suspend_noirq() drops the controller's rail vote only through dev_pm_opp_set_opp(dev, NULL), i.e. only when the controller has an OPP table. sc8280xp describes its PCIe controllers with a bare required-opps = <&rpmhpd_opp_nom>, which genpd turns into a default performance-state vote at attach and which nothing drops in system suspend.
+
+Without an OPP table, drop and restore the genpd performance-state vote when the PCIe link has suspended (pcie->pci->suspended), leaving links that stay active across suspend untouched so CX remains powered for them.
+---
+ drivers/pci/controller/dwc/pcie-qcom.c | 36 ++++++++++++++++++++++++--
+ 1 file changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index efad7c8d1..ba04fcf46 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -26,6 +26,7 @@
+ #include <linux/pci.h>
+ #include <linux/pci-ecam.h>
+ #include <linux/pci-pwrctrl.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_opp.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/platform_device.h>
+@@ -2451,6 +2452,36 @@ static int qcom_pcie_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
++/*
++ * Drop the controller's rail vote for system suspend when the link is down.
++ * With an OPP table the OPP core drops the required-opps vote; without one
++ * (e.g. sc8280xp, which only has a bare required-opps) genpd's default
++ * performance-state vote from required-opps stays in place, holding CX at
++ * nominal for the whole of system sleep.
++ */
++static void qcom_pcie_drop_perf_vote(struct qcom_pcie *pcie)
++{
++	struct device *dev = pcie->pci->dev;
++
++	if (pcie->use_pm_opp)
++		dev_pm_opp_set_opp(dev, NULL);
++	else
++		dev_pm_genpd_set_performance_state(dev, 0);
++}
++
++static void qcom_pcie_restore_genpd_vote(struct qcom_pcie *pcie)
++{
++	struct device *dev = pcie->pci->dev;
++	int pstate;
++
++	if (pcie->use_pm_opp)
++		return;
++
++	pstate = of_get_required_opp_performance_state(dev->of_node, 0);
++	if (pstate > 0)
++		dev_pm_genpd_set_performance_state(dev, pstate);
++}
++
+ static int qcom_pcie_suspend_noirq(struct device *dev)
+ {
+ 	struct qcom_pcie *pcie;
+@@ -2477,8 +2508,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
+ 		if (ret)
+ 			dev_err(dev, "Failed to disable CPU-PCIe interconnect path: %d\n", ret);
+ 
+-		if (pcie->use_pm_opp)
+-			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
++		qcom_pcie_drop_perf_vote(pcie);
+ 	} else {
+ 		/*
+ 		 * Set minimum bandwidth required to keep data path
+@@ -2535,6 +2565,8 @@ static int qcom_pcie_resume_noirq(struct device *dev)
+ 			}
+ 		}
+ 
++		qcom_pcie_restore_genpd_vote(pcie);
++
+ 		ret = icc_enable(pcie->icc_cpu);
+ 		if (ret) {
+ 			dev_err(dev, "Failed to enable CPU-PCIe interconnect path: %d\n", ret);
+-- 
+2.47.3
+

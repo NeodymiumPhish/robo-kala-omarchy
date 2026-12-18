@@ -1,0 +1,75 @@
+From 5a129b18353c0a7cb651d24ae78a1d3aa49c06d1 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 12:10:37 -0500
+Subject: [PATCH] pmdomain: qcom: rpmhpd: keep sc8280xp CX at retention in
+ sleep and enable corner on wake
+
+On the Ntmer TW220 (sc8280xp), collapsing CX to hlvl 0 in s2idle survives sleep entry but resets the board on wakeup, and dropping the wake-set CX vote on power-off also causes a wake-side reset. When sc8280xp CX powers off, keep its active/wake vote at enable_corner and set its sleep-set vote to retention (hlvl 1), leaving all other Qualcomm SoCs unchanged.
+---
+ drivers/pmdomain/qcom/rpmhpd.c | 35 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index 3f50e7d5d..1f775bcbd 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -48,6 +48,8 @@ struct rpmhpd {
+ 	struct generic_pm_domain *parent;
+ 	struct rpmhpd	*peer;
+ 	const bool	active_only;
++	const bool	keep_wake_on_off;
++	const unsigned int sleep_ret_corner;
+ 	unsigned int	corner;
+ 	unsigned int	active_corner;
+ 	unsigned int	enable_corner;
+@@ -816,9 +818,31 @@ static const struct rpmhpd_desc sc8180x_desc = {
+ };
+ 
+ /* SC8280xp RPMH powerdomains */
++/*
++ * On sc8280xp (Ntmer TW220), collapsing CX to hlvl 0 in s2idle survives sleep
++ * entry but resets the board on wakeup, whereas setting CX's sleep-set vote to
++ * retention (hlvl 1) and keeping the active/wake vote at enable_corner allows
++ * AOSD entry and resumes cleanly.
++ */
++static struct rpmhpd sc8280xp_cx_ao;
++static struct rpmhpd sc8280xp_cx = {
++	.pd = { .name = "cx", },
++	.peer = &sc8280xp_cx_ao,
++	.res_name = "cx.lvl",
++	.keep_wake_on_off = true,
++	.sleep_ret_corner = 1,
++};
++
++static struct rpmhpd sc8280xp_cx_ao = {
++	.pd = { .name = "cx_ao", },
++	.active_only = true,
++	.peer = &sc8280xp_cx,
++	.res_name = "cx.lvl",
++};
++
+ static struct rpmhpd *sc8280xp_rpmhpds[] = {
+-	[SC8280XP_CX] = &cx,
+-	[SC8280XP_CX_AO] = &cx_ao,
++	[SC8280XP_CX] = &sc8280xp_cx,
++	[SC8280XP_CX_AO] = &sc8280xp_cx_ao,
+ 	[SC8280XP_EBI] = &ebi,
+ 	[SC8280XP_GFX] = &gfx,
+ 	[SC8280XP_LCX] = &lcx,
+@@ -1014,6 +1038,13 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
+ 		this_sleep_corner = pd->level_count - 1;
+ 	}
+ 
++	if (!corner) {
++		if (pd->keep_wake_on_off && this_active_corner < pd->enable_corner)
++			this_active_corner = pd->enable_corner;
++		if (pd->sleep_ret_corner && pd->sleep_ret_corner < pd->enable_corner)
++			this_sleep_corner = pd->sleep_ret_corner;
++	}
++
+ 	if (peer && peer->enabled) {
+ 		peer_enabled_corner = max(peer->corner, peer->enable_corner);
+ 		to_active_sleep(peer, peer_enabled_corner, &peer_active_corner,
+-- 
+2.47.3
+

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Keep TW220 Omarchy monitor scale presets at 1, 1.25, 1.33333 (1920x1200), 1.6, 2.
+set -euo pipefail
+
+PANEL=/usr/share/omarchy/shell/plugins/panels/monitor/Panel.qml
+CLI=/usr/bin/omarchy-hyprland-monitor-scaling
+
+if [ -f "$PANEL" ]; then
+	sed -i -E 's#^([[:space:]]*readonly property var scalePresets:).*#\1 ["1", "1.25", "1.33333", "1.6", "2"]#' "$PANEL"
+fi
+
+if [ -f "$CLI" ]; then
+	sed -i -E 's#^SCALES=\([^)]*\)#SCALES=(1 1.25 1.33333 1.6 2)#' "$CLI"
+	sed -i -E 's#^1 \| 1\.25 \|.*\)#1 | 1.25 | 1.33333 | 1.6 | 2)#' "$CLI"
+fi

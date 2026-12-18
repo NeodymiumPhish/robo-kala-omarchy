@@ -1,0 +1,234 @@
+From 1e6fe07004a6c5cd540a6efe025569621a9f4a77 Mon Sep 17 00:00:00 2001
+From: tw220 builder <builder@localhost>
+Date: Thu, 17 Dec 2026 16:06:26 -0500
+Subject: [PATCH 48/48] arm64: dts: qcom: sc8280xp-ntmer-tw220: enable rear
+ ov13b10 and front gc5035 cameras
+
+---
+ .../boot/dts/qcom/sc8280xp-ntmer-tw220.dts    | 184 +++++++++++++++++-
+ 1 file changed, 180 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+index fd891fb56..2f23760ec 100644
+--- a/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
++++ b/arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dts
+@@ -14,6 +14,7 @@
+ #include <dt-bindings/input/gpio-keys.h>
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/leds/common.h>
++#include <dt-bindings/media/video-interface-devices.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+ #include <dt-bindings/phy/phy.h>
+ 
+@@ -774,8 +775,8 @@ vreg_l2q: ldo2 {
+ 
+ 			vreg_l3q: ldo3 {
+ 				regulator-name = "vreg_l3q";
+-				regulator-min-microvolt = <2800000>;
+-				regulator-max-microvolt = <2800000>;
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
+ 			};
+ 
+ 			vreg_l4q: ldo4 {
+@@ -786,8 +787,8 @@ vreg_l4q: ldo4 {
+ 
+ 			vreg_l5q: ldo5 {
+ 				regulator-name = "vreg_l5q";
+-				regulator-min-microvolt = <1800000>;
+-				regulator-max-microvolt = <1800000>;
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
+ 			};
+ 
+ 			vreg_l6q: ldo6 {
+@@ -1390,6 +1391,27 @@ camr_indicator_en: camr-indicator-en-state {
+ 		bias-disable;
+ 	};
+ 
++	cam_rear_default: cam-rear-default-state {
++		pins = "gpio59", "gpio66";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_front_default: cam-front-default-state {
++		pins = "gpio15", "gpio67";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	cam_ir_default: cam-ir-default-state {
++		pins = "gpio7";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	hall_int_n_default: hall-int-n-state {
+ 		pins = "gpio107";
+ 		function = "gpio";
+@@ -1632,4 +1654,158 @@ wlan_en: wlan-en-state {
+ 	};
+ };
+ 
++&camss {
++	vdda-phy-supply = <&vreg_l6d>;
++	vdda-pll-supply = <&vreg_l4d>;
++
++	status = "okay";
++
++	ports {
++		/*
++		 * Front IR ov9234 (Windows CAMP_PCFG_QRD 0x03318110) uses the
++		 * split/combo upper half of CSIPHY3 alongside gc5035, which
++		 * mainline camss-csiphy-3ph-1-0 does not support yet; leave it
++		 * disabled so only verified cameras are exposed.
++		 */
++
++		port@2 {
++			csiphy2_ep: endpoint@0 {
++				reg = <0>;
++				clock-lanes = <7>;
++				data-lanes = <0 1 2 3>;
++				remote-endpoint = <&ov13b10_ep>;
++			};
++		};
++
++		port@3 {
++			csiphy3_ep: endpoint@0 {
++				reg = <0>;
++				clock-lanes = <7>;
++				data-lanes = <0 1>;
++				remote-endpoint = <&gc5035_ep>;
++			};
++		};
++	};
++};
++
++&cci0 {
++	/* Disabled until sc8280xp combo-CSIPHY3 split capture is supported for ov9234. */
++	status = "disabled";
++};
++
++&cci0_i2c1 {
++	camera@36 {
++		compatible = "ovti,ov9234";
++		reg = <0x36>;
++
++		reset-gpios = <&tlmm 7 GPIO_ACTIVE_LOW>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_ir_default>, <&cam_mclk4_default>;
++
++		clocks = <&camcc CAMCC_MCLK4_CLK>;
++		assigned-clocks = <&camcc CAMCC_MCLK4_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		orientation = <MEDIA_ORIENTATION_FRONT>;
++
++		dvdd-supply = <&vreg_l2q>;
++		avdd-supply = <&vreg_l6q>;
++		dovdd-supply = <&vreg_l3q>;
++
++		status = "disabled";
++	};
++};
++
++&cci1 {
++	/* Only cci1_i2c0 (gpio10/11) is wired for cameras; gpio123/124 are Bluetooth UART. */
++	pinctrl-names = "default", "sleep";
++	pinctrl-0 = <&cci1_i2c0_default>;
++	pinctrl-1 = <&cci1_i2c0_sleep>;
++	status = "okay";
++};
++
++&cci1_i2c0 {
++	camera@36 {
++		compatible = "ovti,ov13b10";
++		reg = <0x36>;
++
++		reset-gpios = <&tlmm 59 GPIO_ACTIVE_LOW>;
++		pwdn-gpios = <&tlmm 66 GPIO_ACTIVE_LOW>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_rear_default>, <&cam_mclk2_default>;
++
++		leds = <&flash_camr>;
++		led-names = "privacy";
++
++		clocks = <&camcc CAMCC_MCLK2_CLK>;
++		assigned-clocks = <&camcc CAMCC_MCLK2_CLK>;
++		assigned-clock-rates = <19200000>;
++
++		orientation = <MEDIA_ORIENTATION_BACK>;
++
++		dvdd-supply = <&vreg_l1q>;
++		avdd-supply = <&vreg_l7q>;
++		dovdd-supply = <&vreg_l3q>;
++
++		port {
++			ov13b10_ep: endpoint {
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <560000000>;
++				remote-endpoint = <&csiphy2_ep>;
++			};
++		};
++	};
++};
++
++&cci1_i2c1 {
++	status = "disabled";
++};
++
++&cci2 {
++	pinctrl-names = "default", "sleep";
++	pinctrl-0 = <&cci2_i2c1_default>;
++	pinctrl-1 = <&cci2_i2c1_sleep>;
++	status = "okay";
++};
++
++&cci2_i2c1 {
++	camera@37 {
++		compatible = "galaxycore,gc5035";
++		reg = <0x37>;
++
++		reset-gpios = <&tlmm 15 GPIO_ACTIVE_LOW>;
++		pwdn-gpios = <&tlmm 67 GPIO_ACTIVE_LOW>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_front_default>, <&cam_mclk3_default>;
++
++		leds = <&flash_camf>;
++		led-names = "privacy";
++
++		clocks = <&camcc CAMCC_MCLK3_CLK>;
++		assigned-clocks = <&camcc CAMCC_MCLK3_CLK>;
++		assigned-clock-rates = <24000000>;
++
++		orientation = <MEDIA_ORIENTATION_FRONT>;
++
++		dovdd-supply = <&vreg_l3q>;
++		dvdd-supply = <&vreg_l2q>;
++		avdd-supply = <&vreg_l5q>;
++
++		port {
++			gc5035_ep: endpoint {
++				data-lanes = <1 2>;
++				link-frequencies = /bits/ 64 <438000000>;
++				remote-endpoint = <&csiphy3_ep>;
++			};
++		};
++	};
++};
++
++&cci2_i2c0 {
++	status = "disabled";
++};
++
+ #include "sc8280xp-ntmer-tw220-display.dtsi"
+-- 
+2.47.3
+
