@@ -277,6 +277,10 @@ CHROOT_EOF
 	OMAFACE_INSTALL="$WORK/omaface-tw220.install"
 	cat > "$OMAFACE_INSTALL" <<'EOF'
 post_install() {
+  for pamf in /etc/pam.d/*; do
+    [ -f "$pamf" ] && grep -q '/usr/local/lib/omaface/omaface-pam' "$pamf" 2>/dev/null \
+      && sed -i 's|/usr/local/lib/omaface/omaface-pam|/usr/lib/omaface/omaface-pam|g' "$pamf" || true
+  done
   systemctl enable omaface.socket >/dev/null 2>&1 || true
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -288,6 +292,10 @@ MSG
 }
 
 post_upgrade() {
+  for pamf in /etc/pam.d/*; do
+    [ -f "$pamf" ] && grep -q '/usr/local/lib/omaface/omaface-pam' "$pamf" 2>/dev/null \
+      && sed -i 's|/usr/local/lib/omaface/omaface-pam|/usr/lib/omaface/omaface-pam|g' "$pamf" || true
+  done
   /usr/lib/omaface/migrate-config || true
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true

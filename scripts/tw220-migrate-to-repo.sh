@@ -196,8 +196,9 @@ if [ -f "$BAK/omaface-config" ]; then
 fi
 
 # Update any existing PAM / polkit references from legacy /usr/local/lib/omaface -> /usr/lib/omaface
-for pamf in /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/hyprlock /etc/pam.d/sddm /etc/pam.d/greetd; do
-	[ -f "$pamf" ] && sed -i 's|/usr/local/lib/omaface/omaface-pam|/usr/lib/omaface/omaface-pam|g' "$pamf"
+for pamf in /etc/pam.d/*; do
+	[ -f "$pamf" ] && grep -q '/usr/local/lib/omaface/omaface-pam' "$pamf" 2>/dev/null \
+		&& sed -i 's|/usr/local/lib/omaface/omaface-pam|/usr/lib/omaface/omaface-pam|g' "$pamf"
 done
 
 systemctl daemon-reload || true
