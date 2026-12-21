@@ -18,6 +18,7 @@ import fcntl
 import os
 import signal
 import struct
+import subprocess
 import sys
 import time
 
@@ -55,6 +56,24 @@ BUTTONS = {
     "right": BTN_RIGHT,
     "middle": BTN_MIDDLE,
 }
+
+
+def set_cursor_visible_on_touch(keep_visible: bool, timeout_s: int = 4) -> None:
+    """Toggle Hyprland's cursor:hide_on_touch so touchscreen drags on the pad keep the cursor visible."""
+    lua = (
+        f"hl.config({{ cursor = {{ hide_on_touch = false, inactive_timeout = {timeout_s} }} }})"
+        if keep_visible
+        else "hl.config({ cursor = { hide_on_touch = true, inactive_timeout = 0 } })"
+    )
+    try:
+        subprocess.run(
+            ["hyprctl", "eval", lua],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+    except Exception:
+        pass
 
 
 def pack_event(ev_type: int, code: int, value: int) -> bytes:
@@ -180,9 +199,23 @@ class VirtualTrackpad:
 
 def main() -> int:
     pad = VirtualTrackpad()
+    set_cursor_visible_on_touch(True, timeout_s=4)
+
+    # Brief settle for libinput/Hyprland to register the virtual pointer, then
+    # nudge 1px and back so the cursor appears immediately when the pad opens.
+    time.sleep(0.12)
+    try:
+        pad.emit([(EV_REL, REL_X, 1)])
+        pad.emit([(EV_REL, REL_X, -1)])
+    except OSError:
+        pass
+
+    def _cleanup() -> None:
+        pad.close()
+        set_cursor_visible_on_touch(False)
 
     def _stop(_signum, _frame):
-        pad.close()
+        _cleanup()
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _stop)
@@ -210,7 +243,7 @@ def main() -> int:
             except (ValueError, OSError):
                 continue
     finally:
-        pad.close()
+        _cleanup()
     return 0
 
 
