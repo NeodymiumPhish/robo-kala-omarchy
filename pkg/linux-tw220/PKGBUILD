@@ -2,7 +2,7 @@
 # For fast x86_64 cross-compilation (WSL2 / GitHub Actions), use pkg/build-linux-tw220.sh.
 
 pkgname=linux-tw220
-pkgver=7.4rc7
+pkgver=7.4.0
 pkgrel=1
 pkgdesc='Linux kernel + DTB + v4l2loopback for Robo & Kala / Ntmer TW220 (SC8280XP)'
 arch=('aarch64')
@@ -17,7 +17,7 @@ provides=('V4L2LOOPBACK-MODULE')
 makedepends=('bc' 'bison' 'flex' 'git' 'libelf' 'openssl' 'python' 'kmod')
 options=('!strip' '!debug')
 
-_kernel_tag="v7.4-rc7"
+_kernel_tag="v7.4"
 _v4l2loopback_tag="v0.15.4"
 
 source=(

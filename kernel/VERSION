@@ -2,12 +2,12 @@
 # Sourced by build-all.sh, pkg/build-*.sh, and GitHub Actions workflows.
 
 # Upstream Linux kernel target (tag in git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git)
-KERNEL_TAG=v7.4-rc7
+KERNEL_TAG=v7.4
 # Tracked major.minor series for automated stable point-release updates (e.g. 7.4 -> 7.4.1, 7.4.2)
 KERNEL_SERIES=7.4
 # Arch pkgver MUST NOT contain '+' or '-' (GitHub Releases mangles '+' into '.').
 # Convert e.g. v7.4-rc7 -> 7.4rc7, v7.4 -> 7.4.0, v7.4.1 -> 7.4.1.
-KERNEL_PKGVER=7.4rc7
+KERNEL_PKGVER=7.4.0
 KERNEL_PKGREL=1
 
 # Out-of-tree v4l2loopback module built alongside linux-tw220
