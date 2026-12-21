@@ -77,7 +77,18 @@ if [ "$HOOK_MODE" = 1 ] && in_chroot; then
 	exit 0
 fi
 
-# Resolve latest installed TW220 kernel version if not provided
+# Resolve installed TW220 kernel version if not provided.
+# Prefer the vmlinuz owned by linux-tw220 so both upgrades and in-place downgrades
+# pick the packaged kernel even while 10-linux-modules-post.hook keeps the running
+# kernel's modules on disk until reboot.
+if [ -z "$KVER" ]; then
+	if command -v pacman >/dev/null 2>&1; then
+		pkg_vmlinuz=$(pacman -Ql linux-tw220 2>/dev/null | awk '$2 ~ /^\/usr\/lib\/modules\/.*\/vmlinuz$/ {print $2; exit}' || true)
+		if [ -n "${pkg_vmlinuz:-}" ] && [ -f "$pkg_vmlinuz" ]; then
+			KVER=$(basename "$(dirname "$pkg_vmlinuz")")
+		fi
+	fi
+fi
 if [ -z "$KVER" ]; then
 	KVER=$(
 		for v in /usr/lib/modules/*tw220*/vmlinuz; do
