@@ -32,7 +32,8 @@ printf '%s:4:\n' "$FPR" > "$PUB_DIR/tw220-trusted"
 : > "$PUB_DIR/tw220-revoked"
 
 gpg --export-secret-keys --armor "$FPR" > "$PRIV_DIR/tw220-repo-private.asc"
-chmod 600 "$PRIV_DIR/tw220-repo-private.asc"
+gpg --export-secret-keys "$FPR" | base64 -w0 > "$PRIV_DIR/tw220-repo-private.b64"
+chmod 600 "$PRIV_DIR/tw220-repo-private.asc" "$PRIV_DIR/tw220-repo-private.b64"
 
 echo
 echo "==> Public keyring written to:"
@@ -41,8 +42,8 @@ echo "    $PUB_DIR/tw220-trusted"
 echo "    (Commit these files to git so tw220-keyring and users trust your repo.)"
 echo
 echo "==> Fingerprint: $FPR"
-echo "==> Private key saved (DO NOT COMMIT): $PRIV_DIR/tw220-repo-private.asc"
+echo "==> Private key saved (DO NOT COMMIT): $PRIV_DIR/tw220-repo-private.asc (+ .b64)"
 echo
 echo "To enable signed CI releases on GitHub Actions, set these repository secrets:"
 echo "  gh secret set TW220_GPG_FPR --body '$FPR'"
-echo "  gh secret set TW220_GPG_PRIVATE_KEY < '$PRIV_DIR/tw220-repo-private.asc'"
+echo "  gh secret set TW220_GPG_PRIVATE_KEY < '$PRIV_DIR/tw220-repo-private.b64'"

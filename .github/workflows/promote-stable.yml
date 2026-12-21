@@ -42,7 +42,11 @@ jobs:
             export GNUPGHOME=/tmp/tw220-gnupg
             mkdir -p "$GNUPGHOME"
             chmod 700 "$GNUPGHOME"
-            printf '%s\n' "$TW220_GPG_PRIVATE_KEY" | gpg --batch --import
+            if printf '%s' "$TW220_GPG_PRIVATE_KEY" | grep -q 'BEGIN PGP'; then
+              printf '%s\n' "$TW220_GPG_PRIVATE_KEY" | tr -d '\r' | gpg --batch --import
+            else
+              printf '%s' "$TW220_GPG_PRIVATE_KEY" | tr -d '[:space:]' | base64 -d | gpg --batch --import
+            fi
             GPG_ARGS=(--gpg-key "$TW220_GPG_FPR")
           fi
 

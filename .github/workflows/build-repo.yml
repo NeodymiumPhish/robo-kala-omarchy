@@ -31,6 +31,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-repo-${{ github.ref }}-${{ github.event.inputs.channel || 'testing' }}
+  cancel-in-progress: true
+
 jobs:
   meta:
     runs-on: ubuntu-latest
@@ -80,13 +84,16 @@ jobs:
         run: |
           set -euo pipefail
           source kernel/VERSION
-          mkdir -p "$HOME/rk/pkgs"
+          export CROSS_COMPILE="ccache aarch64-linux-gnu-"
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$HOME/rk/pkgs" "$CCACHE_DIR"
           if ! git clone --depth 1 --branch "$KERNEL_TAG" https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$HOME/rk/linux" 2>/dev/null; then
             git clone --depth 1 --branch "$KERNEL_TAG" https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git "$HOME/rk/linux"
           fi
           bash kernel/apply-patches.sh "$HOME/rk/linux"
           bash kernel/build.sh "$HOME/rk/linux"
           bash pkg/build-linux-tw220.sh "$HOME/rk/linux/out" "$HOME/rk/pkgs"
+          ccache -s || true
           ls -lh "$HOME/rk/pkgs"
 
       - uses: actions/upload-artifact@v4
@@ -206,7 +213,11 @@ jobs:
             export GNUPGHOME=/tmp/tw220-gnupg
             mkdir -p "$GNUPGHOME"
             chmod 700 "$GNUPGHOME"
-            printf '%s\n' "$TW220_GPG_PRIVATE_KEY" | gpg --batch --import
+            if printf '%s' "$TW220_GPG_PRIVATE_KEY" | grep -q 'BEGIN PGP'; then
+              printf '%s\n' "$TW220_GPG_PRIVATE_KEY" | tr -d '\r' | gpg --batch --import
+            else
+              printf '%s' "$TW220_GPG_PRIVATE_KEY" | tr -d '[:space:]' | base64 -d | gpg --batch --import
+            fi
             GPG_ARGS=(--gpg-key "$TW220_GPG_FPR")
             # Re-sign any newly built packages
             for f in /tmp/new-pkgs/*.pkg.tar.zst; do

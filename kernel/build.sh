@@ -12,7 +12,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 [ -f "$HERE/VERSION" ] && source "$HERE/VERSION"
 V4L2LOOPBACK_TAG=${V4L2LOOPBACK_TAG:-v0.15.4}
 
-export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+export ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 cd "$TREE"
 
 if [ ! -f .config ] || [ "$HERE/tw220.config" -nt .config ]; then
