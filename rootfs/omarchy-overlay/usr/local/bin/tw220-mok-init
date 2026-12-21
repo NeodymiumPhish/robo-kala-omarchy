@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Initialize or import a local Machine Owner Key (MOK) for automatic on-device UKI signing.
+# Usage:
+#   sudo tw220-mok-init                        # generate a new per-device MOK in /etc/tw220/keys
+#   sudo tw220-mok-init --import <dir-or-key>  # copy an existing already-enrolled MOK.key + MOK.crt
+set -euo pipefail
+
+[ "$(id -u)" = 0 ] || { echo "run with sudo: sudo tw220-mok-init" >&2; exit 1; }
+
+KEYDIR="${TW220_KEYDIR:-/etc/tw220/keys}"
+ESP="${TW220_ESP:-/efi}"
+IMPORT_SRC=""
+
+if [ "${1:-}" = "--import" ]; then
+	IMPORT_SRC=${2:?--import requires a directory containing MOK.key and MOK.crt}
+fi
+
+install -d -m 700 -o root -g root "$KEYDIR"
+
+if [ -n "$IMPORT_SRC" ]; then
+	[ -f "$IMPORT_SRC/MOK.key" ] && [ -f "$IMPORT_SRC/MOK.crt" ] || {
+		echo "ERROR: $IMPORT_SRC must contain MOK.key and MOK.crt" >&2
+		exit 1
+	}
+	install -m 600 -o root -g root "$IMPORT_SRC/MOK.key" "$KEYDIR/MOK.key"
+	install -m 644 -o root -g root "$IMPORT_SRC/MOK.crt" "$KEYDIR/MOK.crt"
+	if [ -f "$IMPORT_SRC/MOK.cer" ]; then
+		install -m 644 -o root -g root "$IMPORT_SRC/MOK.cer" "$KEYDIR/MOK.cer"
+	else
+		openssl x509 -in "$KEYDIR/MOK.crt" -outform DER -out "$KEYDIR/MOK.cer"
+		chmod 644 "$KEYDIR/MOK.cer"
+	fi
+	echo "==> Imported MOK into $KEYDIR"
+	openssl x509 -in "$KEYDIR/MOK.crt" -noout -subject -serial -fingerprint -sha1
+	exit 0
+fi
+
+if [ -f "$KEYDIR/MOK.key" ] && [ -f "$KEYDIR/MOK.crt" ]; then
+	echo "MOK already exists in $KEYDIR (not overwriting):"
+	openssl x509 -in "$KEYDIR/MOK.crt" -noout -subject -serial -fingerprint -sha1
+	exit 0
+fi
+
+umask 077
+HOST_TAG=$(hostname -s 2>/dev/null || echo tw220)
+openssl req -new -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
+	-subj "/CN=TW220 Local MOK (${HOST_TAG})/" \
+	-addext "extendedKeyUsage=codeSigning" \
+	-keyout "$KEYDIR/MOK.key" -out "$KEYDIR/MOK.crt"
+openssl x509 -in "$KEYDIR/MOK.crt" -outform DER -out "$KEYDIR/MOK.cer"
+chmod 600 "$KEYDIR/MOK.key"
+chmod 644 "$KEYDIR/MOK.crt" "$KEYDIR/MOK.cer"
+
+echo "==> Generated new per-device MOK in $KEYDIR:"
+openssl x509 -in "$KEYDIR/MOK.crt" -noout -subject -serial -fingerprint -sha1
+
+if mountpoint -q "$ESP" && [ -d "$ESP/EFI/tw220" ]; then
+	install -m 644 "$KEYDIR/MOK.cer" "$ESP/EFI/tw220/TW220-LOCAL-MOK.cer"
+	echo "==> Copied certificate to $ESP/EFI/tw220/TW220-LOCAL-MOK.cer"
+fi
+
+echo
+echo "Next step: enroll this MOK in shim/MokManager BEFORE rebooting into a newly signed UKI."
+if command -v mokutil >/dev/null 2>&1 && [ -d /sys/firmware/efi/efivars ]; then
+	echo "Attempting to queue enrollment via mokutil (you will set a one-time enrollment password):"
+	if mokutil --import "$KEYDIR/MOK.cer"; then
+		echo "==> Enrollment queued. Reboot and confirm in MokManager, then run: sudo tw220-rebuild-uki"
+		exit 0
+	else
+		echo "NOTE: mokutil --import is unavailable (efi=noruntime is active on TW220)." >&2
+	fi
+fi
+
+cat <<EOF
+Because efi=noruntime is set on TW220, enroll via MokManager from the EFI partition:
+  1. Keep your current working UKI in place until the new key is enrolled.
+  2. Reboot into shim -> press a key to enter MokManager (or temporarily boot MokManager.efi),
+     choose: Enroll key from disk -> EFI -> tw220 -> TW220-LOCAL-MOK.cer -> Continue -> Yes -> Reboot.
+  3. After enrolling, run: sudo tw220-rebuild-uki
+Tip: If you already enrolled your build-host MOK during initial setup, you can skip enrollment
+     completely by running: sudo tw220-mok-init --import /path/to/your/existing/keys
+EOF

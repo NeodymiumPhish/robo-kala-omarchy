@@ -1,0 +1,58 @@
+# Reference PKGBUILD for native Arch Linux ARM builds of linux-tw220.
+# For fast x86_64 cross-compilation (WSL2 / GitHub Actions), use pkg/build-linux-tw220.sh.
+
+pkgname=linux-tw220
+pkgver=7.4rc7
+pkgrel=1
+pkgdesc='Linux kernel + DTB + v4l2loopback for Robo & Kala / Ntmer TW220 (SC8280XP)'
+arch=('aarch64')
+url='https://github.com/NeodymiumPhish/robo-kala-omarchy'
+license=('GPL-2.0-only')
+depends=('coreutils' 'kmod' 'initramfs')
+optdepends=(
+  'tw220-support: automatic slim initramfs, MOK-signed UKI rebuild, and hardware configs'
+  'linux-firmware-qcom: Qualcomm SoC firmware'
+)
+provides=('V4L2LOOPBACK-MODULE')
+makedepends=('bc' 'bison' 'flex' 'git' 'libelf' 'openssl' 'python' 'kmod')
+options=('!strip' '!debug')
+
+_kernel_tag="v7.4-rc7"
+_v4l2loopback_tag="v0.15.4"
+
+source=(
+  "linux::git+https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git#tag=${_kernel_tag}"
+  "v4l2loopback::git+https://github.com/v4l2loopback/v4l2loopback.git#tag=${_v4l2loopback_tag}"
+)
+sha256sums=('SKIP' 'SKIP')
+
+prepare() {
+  local repo_root
+  repo_root="$(cd "${startdir}/../.." && pwd)"
+  bash "${repo_root}/kernel/apply-patches.sh" "${srcdir}/linux"
+}
+
+build() {
+  local repo_root
+  repo_root="$(cd "${startdir}/../.." && pwd)"
+  cd "${srcdir}/linux"
+  make defconfig
+  scripts/kconfig/merge_config.sh -m -O . .config "${repo_root}/kernel/tw220.config"
+  make olddefconfig
+  make -j"$(nproc)" Image modules qcom/sc8280xp-ntmer-tw220.dtb
+  make -C "${srcdir}/linux" M="${srcdir}/v4l2loopback" -j"$(nproc)" modules
+}
+
+package() {
+  cd "${srcdir}/linux"
+  local kver
+  kver="$(make -s kernelrelease)"
+  make INSTALL_MOD_PATH="${pkgdir}/usr" INSTALL_MOD_STRIP=1 modules_install
+  make -C "${srcdir}/linux" M="${srcdir}/v4l2loopback" \
+    INSTALL_MOD_PATH="${pkgdir}/usr" INSTALL_MOD_DIR=extra INSTALL_MOD_STRIP=1 modules_install
+  rm -f "${pkgdir}/usr/lib/modules/${kver}/build" "${pkgdir}/usr/lib/modules/${kver}/source"
+  # Deliberately omit pkgbase so stock mkinitcpio hook stays a no-op; 95-tw220-uki.hook handles UKIs.
+  install -Dm644 arch/arm64/boot/Image "${pkgdir}/usr/lib/modules/${kver}/vmlinuz"
+  install -Dm644 arch/arm64/boot/dts/qcom/sc8280xp-ntmer-tw220.dtb \
+    "${pkgdir}/usr/lib/modules/${kver}/dtb/sc8280xp-ntmer-tw220.dtb"
+}

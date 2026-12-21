@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# Build, MOK-sign, and safely install the TW220 Unified Kernel Image (UKI) on-device.
+# Triggered automatically by 95-tw220-uki.hook after linux-tw220 upgrades, or run manually.
+#
+# Usage:
+#   sudo tw220-rebuild-uki [--hook] [--dry-run] [--no-sign] [--kver <kver>] [--output <path>]
+#
+# Safety guarantees for the TW220:
+# - Uses /etc/mkinitcpio.conf.d/90-tw220.conf to build the slim initramfs containing
+#   the tablet's locally extracted ADSP firmware (qcadsp8280.mbn + .jsn) while keeping
+#   CDSP/SLPI firmware out of the initramfs.
+# - Signs with the tablet's local MOK (/etc/tw220/keys/MOK.{key,crt}) and verifies with sbverify.
+# - Respects the shared 260 MiB Windows internal ESP: keeps 1 previous known-good UKI as
+#   a fallback entry in systemd-boot when space permits, or backs up to /var/backups/tw220-efi/
+#   before replacing in-place, and SHA-256 verifies the written EFI binary.
+set -euo pipefail
+
+HOOK_MODE=0
+DRY_RUN=0
+NO_SIGN=0
+KVER=""
+CUSTOM_OUT=""
+CONF="${TW220_UKI_CONF:-/etc/tw220/uki.conf}"
+
+while (($#)); do
+	case "$1" in
+	--hook)    HOOK_MODE=1 ;;
+	--dry-run) DRY_RUN=1 ;;
+	--no-sign) NO_SIGN=1 ;;
+	--kver)    KVER=${2:?--kver requires a value}; shift ;;
+	--output)  CUSTOM_OUT=${2:?--output requires a value}; shift ;;
+	-h|--help)
+		sed -n '2,15p' "$0"
+		exit 0
+		;;
+	*)
+		echo "tw220-rebuild-uki: unknown option: $1" >&2
+		exit 2
+		;;
+	esac
+	shift
+done
+
+[ "$(id -u)" = 0 ] || [ "$DRY_RUN" = 1 ] || { echo "tw220-rebuild-uki: must run as root" >&2; exit 1; }
+
+# Defaults (overridable in /etc/tw220/uki.conf)
+ROOT="auto"
+OS_NAME="auto"
+OS_ID="omarchy"
+UKI_NAME="auto"
+FALLBACK_NAME="tw220-omarchy-previous.efi"
+KEYDIR="/etc/tw220/keys"
+ESP="/efi"
+EXTRA_CMDLINE=""
+STUB="/usr/lib/systemd/boot/efi/linuxaa64.efi.stub"
+MKINITCPIO_CONF="/etc/mkinitcpio.conf.d/90-tw220.conf"
+
+if [ -r "$CONF" ]; then
+	# shellcheck disable=SC1090
+	source "$CONF"
+fi
+
+# Detect chroot / image-build environment when invoked from pacman hook
+in_chroot() {
+	if [ -r /proc/1/root ] && [ -r / ]; then
+		local r1 r2
+		r1=$(stat -c '%d:%i' /proc/1/root 2>/dev/null || true)
+		r2=$(stat -c '%d:%i' / 2>/dev/null || true)
+		[ -n "$r1" ] && [ -n "$r2" ] && [ "$r1" != "$r2" ] && return 0
+	fi
+	[ ! -d /run/systemd/system ] && return 0
+	return 1
+}
+
+if [ "$HOOK_MODE" = 1 ] && in_chroot; then
+	echo "tw220-rebuild-uki: running inside chroot/image build; skipping live ESP install"
+	exit 0
+fi
+
+# Resolve latest installed TW220 kernel version if not provided
+if [ -z "$KVER" ]; then
+	KVER=$(
+		for v in /usr/lib/modules/*tw220*/vmlinuz; do
+			[ -f "$v" ] || continue
+			basename "$(dirname "$v")"
+		done | sort -V | tail -n 1
+	)
+fi
+if [ -z "$KVER" ] || [ ! -f "/usr/lib/modules/$KVER/vmlinuz" ]; then
+	echo "tw220-rebuild-uki: no installed TW220 kernel found under /usr/lib/modules/*tw220*/vmlinuz" >&2
+	exit 1
+fi
+
+VMLINUZ="/usr/lib/modules/$KVER/vmlinuz"
+DTB="/usr/lib/modules/$KVER/dtb/sc8280xp-ntmer-tw220.dtb"
+[ -f "$DTB" ] || DTB="/boot/dtbs/qcom/sc8280xp-ntmer-tw220.dtb"
+[ -f "$DTB" ] || { echo "tw220-rebuild-uki: missing DTB for $KVER" >&2; exit 1; }
+[ -f "$STUB" ] || { echo "tw220-rebuild-uki: missing EFI stub: $STUB (install systemd)" >&2; exit 1; }
+[ -f "$MKINITCPIO_CONF" ] || { echo "tw220-rebuild-uki: missing $MKINITCPIO_CONF" >&2; exit 1; }
+
+# Verify locally extracted Qualcomm ADSP firmware is present before building initramfs
+FW_DIR="/usr/lib/firmware/qcom/sc8280xp/Ntmer/tw220"
+missing_fw=()
+for f in qcadsp8280.mbn adspr.jsn adspua.jsn battmgr.jsn; do
+	[ -f "$FW_DIR/$f" ] || missing_fw+=("$FW_DIR/$f")
+done
+if (( ${#missing_fw[@]} > 0 )); then
+	echo "tw220-rebuild-uki: WARNING: missing required TW220 ADSP firmware:" >&2
+	printf '  %s\n' "${missing_fw[@]}" >&2
+	echo "Extract firmware from Windows using collect-tw220-firmware.ps1, copy to $FW_DIR, then re-run: sudo tw220-rebuild-uki" >&2
+	[ "$HOOK_MODE" = 1 ] && exit 0 || exit 1
+fi
+
+# Resolve auto ROOT / OS_NAME / UKI_NAME based on current root block device
+ROOT_DEV=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+IS_INTERNAL=0
+case "$ROOT_DEV" in
+/dev/nvme0n1*) IS_INTERNAL=1 ;;
+esac
+
+if [ "$ROOT" = "auto" ]; then
+	if [ "$IS_INTERNAL" = 1 ]; then
+		ROOT="PARTLABEL=tw220-linux"
+	else
+		ROOT="PARTLABEL=tw220-root"
+	fi
+fi
+if [ "$OS_NAME" = "auto" ]; then
+	if [ "$IS_INTERNAL" = 1 ]; then
+		OS_NAME="Omarchy internal"
+	else
+		OS_NAME="Omarchy"
+	fi
+fi
+if [ "$UKI_NAME" = "auto" ]; then
+	if [ "$IS_INTERNAL" = 1 ]; then
+		UKI_NAME="tw220-omarchy-internal.efi"
+	else
+		UKI_NAME="tw220-omarchy-usb.efi"
+	fi
+fi
+
+# Check MOK key availability before doing work
+if [ "$NO_SIGN" = 0 ]; then
+	if [ ! -f "$KEYDIR/MOK.key" ] || [ ! -f "$KEYDIR/MOK.crt" ]; then
+		cat >&2 <<EOF
+tw220-rebuild-uki: WARNING: local MOK keypair not found in $KEYDIR.
+Your existing UKI on $ESP was NOT modified.
+To enable automatic signed UKI updates on this tablet:
+  - Copy your already-enrolled MOK.key (mode 600) and MOK.crt into $KEYDIR, OR
+  - Generate and enroll a new per-device MOK with: sudo tw220-mok-init
+Then run: sudo tw220-rebuild-uki
+EOF
+		[ "$HOOK_MODE" = 1 ] && exit 0 || exit 1
+	fi
+fi
+
+WORK=$(mktemp -d /tmp/tw220-uki.XXXXXX)
+trap 'rm -rf "$WORK"' EXIT
+
+INITRD="$WORK/initramfs-$KVER.img"
+UNSIGNED="$WORK/uki-unsigned.efi"
+SIGNED="$WORK/uki-signed.efi"
+
+echo "==> Building slim initramfs for $KVER"
+mkinitcpio -k "$KVER" -c "$MKINITCPIO_CONF" -g "$INITRD"
+
+# Sanity check initramfs firmware contents (ADSP required, CDSP/SLPI forbidden)
+initrd_list=$(lsinitcpio "$INITRD")
+grep -q 'qcadsp8280\.mbn' <<<"$initrd_list" || {
+	echo "tw220-rebuild-uki: ERROR: qcadsp8280.mbn missing from initramfs" >&2
+	exit 1
+}
+if grep -qE 'qccdsp8280\.mbn|qcslpi8280\.mbn' <<<"$initrd_list"; then
+	echo "tw220-rebuild-uki: ERROR: CDSP/SLPI firmware leaked into initramfs" >&2
+	exit 1
+fi
+
+CMDLINE="root=$ROOT rw rootwait console=tty0 arm64.nopauth efi=noruntime $EXTRA_CMDLINE"
+CMDLINE=$(echo $CMDLINE)
+OSREL=$(printf 'NAME="%s"\nID=%s\nPRETTY_NAME="%s (TW220, %s)"\n' "$OS_NAME" "$OS_ID" "$OS_NAME" "$KVER")
+
+echo "==> Assembling UKI ($KVER, $ROOT)"
+ukify build \
+	--stub "$STUB" \
+	--efi-arch aa64 \
+	--linux "$VMLINUZ" \
+	--devicetree "$DTB" \
+	--initrd "$INITRD" \
+	--cmdline "$CMDLINE" \
+	--uname "$KVER" \
+	--os-release "$OSREL" \
+	--output "$UNSIGNED" >/dev/null
+
+if [ "$NO_SIGN" = 0 ]; then
+	echo "==> Signing UKI with local MOK ($KEYDIR/MOK.crt)"
+	sbsign --key "$KEYDIR/MOK.key" --cert "$KEYDIR/MOK.crt" --output "$SIGNED" "$UNSIGNED"
+	sbverify --cert "$KEYDIR/MOK.crt" "$SIGNED" >/dev/null
+	FINAL_UKI="$SIGNED"
+else
+	FINAL_UKI="$UNSIGNED"
+fi
+
+new_sha=$(sha256sum "$FINAL_UKI" | awk '{print $1}')
+new_bytes=$(stat -c '%s' "$FINAL_UKI")
+echo "==> UKI ready: $(( (new_bytes + 1048575) / 1048576 )) MiB (sha256 ${new_sha:0:12})"
+
+if [ -n "$CUSTOM_OUT" ]; then
+	install -Dm644 "$FINAL_UKI" "$CUSTOM_OUT"
+	echo "==> Wrote $CUSTOM_OUT"
+	exit 0
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+	echo "==> Dry run complete; $ESP not modified"
+	exit 0
+fi
+
+# Verify ESP is mounted
+if ! mountpoint -q "$ESP"; then
+	if findmnt --fstab "$ESP" >/dev/null 2>&1; then
+		mount "$ESP"
+	else
+		echo "tw220-rebuild-uki: WARNING: $ESP is not mounted; skipping ESP install" >&2
+		[ "$HOOK_MODE" = 1 ] && exit 0 || exit 1
+	fi
+fi
+
+LINUX_DIR="$ESP/EFI/Linux"
+mkdir -p "$LINUX_DIR"
+ACTIVE_PATH="$LINUX_DIR/$UKI_NAME"
+FALLBACK_PATH="$LINUX_DIR/$FALLBACK_NAME"
+
+# Legacy versioned UKI filename cleanup (e.g., tw220-7.4.0-rc7-tw220+-omarchy-internal.efi)
+legacy_uki=""
+if [ ! -f "$ACTIVE_PATH" ]; then
+	for cand in "$LINUX_DIR"/tw220-*-omarchy-*.efi; do
+		[ -f "$cand" ] || continue
+		[ "$cand" = "$FALLBACK_PATH" ] && continue
+		legacy_uki="$cand"
+		break
+	done
+fi
+
+# Skip rewrite if active UKI is already identical
+if [ -f "$ACTIVE_PATH" ] && [ "$(sha256sum "$ACTIVE_PATH" | awk '{print $1}')" = "$new_sha" ]; then
+	echo "==> $ACTIVE_PATH is already up to date"
+	exit 0
+fi
+
+# Compute free bytes on ESP + reclaimable bytes from replacing previous fallback
+free_bytes=$(df -B1 --output=avail "$ESP" | tail -n 1 | tr -d ' ')
+fallback_bytes=0
+[ -f "$FALLBACK_PATH" ] && fallback_bytes=$(stat -c '%s' "$FALLBACK_PATH")
+margin_bytes=$(( 8 * 1024 * 1024 )) # keep >= 8 MiB headroom on the shared Windows ESP
+
+prev_source=""
+if [ -f "$ACTIVE_PATH" ]; then
+	prev_source="$ACTIVE_PATH"
+elif [ -n "$legacy_uki" ] && [ -f "$legacy_uki" ]; then
+	prev_source="$legacy_uki"
+fi
+
+if [ -n "$prev_source" ] && (( free_bytes + fallback_bytes >= new_bytes + margin_bytes )); then
+	echo "==> Rotating previous UKI -> $FALLBACK_NAME (rollback slot)"
+	rm -f "$FALLBACK_PATH"
+	mv -f "$prev_source" "$FALLBACK_PATH"
+elif [ -n "$prev_source" ]; then
+	# Tight on ESP space: back up old UKIs to rootfs before replacing in-place
+	bak_dir="/var/backups/tw220-efi/$(date +%Y%m%d-%H%M%S)"
+	mkdir -p "$bak_dir"
+	echo "==> ESP low on free space ($(( free_bytes / 1048576 )) MiB free); backing up old UKIs to $bak_dir"
+	cp -a "$LINUX_DIR"/tw220*.efi "$bak_dir/" 2>/dev/null || true
+	rm -f "$FALLBACK_PATH" "$prev_source"
+	free_bytes=$(df -B1 --output=avail "$ESP" | tail -n 1 | tr -d ' ')
+	if (( free_bytes < new_bytes + (2 * 1024 * 1024) )); then
+		echo "tw220-rebuild-uki: ERROR: insufficient space on $ESP even after pruning old TW220 UKIs" >&2
+		cp -a "$bak_dir"/*.efi "$LINUX_DIR/" 2>/dev/null || true
+		exit 1
+	fi
+fi
+
+# Write new UKI and verify SHA-256 on disk
+cp "$FINAL_UKI" "$ACTIVE_PATH"
+sync
+dst_sha=$(sha256sum "$ACTIVE_PATH" | awk '{print $1}')
+if [ "$dst_sha" != "$new_sha" ]; then
+	echo "tw220-rebuild-uki: ERROR: SHA-256 mismatch after writing $ACTIVE_PATH!" >&2
+	if [ -f "$FALLBACK_PATH" ]; then
+		cp -f "$FALLBACK_PATH" "$ACTIVE_PATH"
+		sync
+	fi
+	exit 1
+fi
+
+# Keep systemd-boot defaulting to the active UKI (fallback stays selectable in menu)
+LOADER_CONF="$ESP/loader/loader.conf"
+if [ -f "$LOADER_CONF" ]; then
+	if grep -qE '^[[:space:]]*default[[:space:]]+' "$LOADER_CONF"; then
+		sed -i -E "s|^[[:space:]]*default[[:space:]]+.*|default $UKI_NAME|" "$LOADER_CONF"
+	else
+		printf 'default %s\n' "$UKI_NAME" >> "$LOADER_CONF"
+	fi
+fi
+
+echo "==> Installed $ACTIVE_PATH ($KVER, verified)"
+[ -f "$FALLBACK_PATH" ] && echo "    Fallback available in systemd-boot: $FALLBACK_NAME"
+df -h "$ESP" | tail -n 1

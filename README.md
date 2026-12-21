@@ -22,10 +22,14 @@ Reproducible Linux kernel, rootfs, Unified Kernel Image (UKI), and Secure Boot E
 ## Repository Layout
 
 - [`build-all.sh`](build-all.sh) — End-to-end WSL/Linux build orchestrator (`kernel` -> `rootfs` + `initramfs` -> signed `UKI` -> `ESP` -> `.img` / optional `.img.xz`).
-- [`kernel/`](kernel/) — Kernel configs (`tw220.config`, `tw220-debug.config`), patch series (`patches/`), `apply-patches.sh`, and `build.sh`.
+- [`kernel/`](kernel/) — Version manifest (`VERSION`), kernel configs (`tw220.config`, `tw220-debug.config`), patch series (`patches/`), `apply-patches.sh`, and `build.sh`.
+- [`pkg/`](pkg/) — Arch ARM packaging suite (`linux-tw220`, `tw220-support`, `tw220-sensors`, `wvkbd-mobintl`, `omaface-tw220`, `tw220-keyring`) and `[tw220]` repository builder (`build-all-pkgs.sh`, `build-repo.sh`, `init-repo-key.sh`).
+- [`scripts/`](scripts/) — Existing-tablet migration script (`tw220-migrate-to-repo.sh`) and upstream `kernel.org` release checker (`check-upstream-kernel.py`).
+- [`.github/workflows/`](.github/workflows/) — Automated daily upstream kernel checker, `testing` repo builder, and manual `testing` -> `stable` promoter.
 - [`boot/`](boot/) — MOK generation (`make-mok.sh`), UKI assembly/signing (`make-uki.sh`), ESP layout + single-signature shim trimming (`make-esp.sh`, `shim-keep-signature.py`), USB writer (`write-usb.ps1`), and internal ESP installer (`install-internal-esp.ps1`).
 - [`rootfs/`](rootfs/) — Image builder (`make-image.sh`), distro rootfs builders (`prepare-rootfs-omarchy.sh`, `prepare-rootfs-opensuse.sh`, `prepare-rootfs.sh`), hardware overlay (`overlay/`), and Omarchy overlay (`omarchy-overlay/`).
 - [`firmware/collect-tw220-firmware.ps1`](firmware/collect-tw220-firmware.ps1) — Read-only Windows collector for Qualcomm `.mbn`/`.jsn` firmware and `sensors-rootfs/` SSC sensor data (placed into git-ignored `firmware/tw220/`).
+- [`docs/UPDATES.md`](docs/UPDATES.md) — `[tw220]` pacman repository, on-device MOK-signed UKI updates, existing-tablet migration, and maintainer release guide.
 - [`OMARCHY.md`](OMARCHY.md) — Omarchy 4.6 build details, first-boot setup, internal NVMe install, and TW220-specific features.
 - [`BRINGUP.md`](BRINGUP.md) — Hardware bring-up runbook, TW220 UEFI Secure Boot notes (`db` / 2023 CA, shim single-signature quirk), and individual manual build steps.
 

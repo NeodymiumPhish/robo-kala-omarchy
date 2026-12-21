@@ -1,0 +1,65 @@
+name: Promote TW220 Testing Repo to Stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "promote" to publish repo-testing-aarch64 to repo-stable-aarch64 after hardware boot verification'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TW220_GPG_FPR: ${{ secrets.TW220_GPG_FPR }}
+      TW220_GPG_PRIVATE_KEY: ${{ secrets.TW220_GPG_PRIVATE_KEY }}
+    steps:
+      - name: Verify confirmation
+        run: |
+          if [ "${{ github.event.inputs.confirm }}" != "promote" ]; then
+            echo "Confirmation did not match 'promote'; aborting." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Promote testing packages to stable release
+        run: |
+          set -euo pipefail
+          SRC_TAG="repo-testing-aarch64"
+          DST_TAG="repo-stable-aarch64"
+          REPO_DIR=/tmp/tw220-stable
+          mkdir -p "$REPO_DIR"
+
+          gh release download "$SRC_TAG" -p '*.pkg.tar.zst' -p '*.pkg.tar.zst.sig' -D "$REPO_DIR"
+
+          GPG_ARGS=()
+          if [ -n "${TW220_GPG_PRIVATE_KEY:-}" ] && [ -n "${TW220_GPG_FPR:-}" ]; then
+            export GNUPGHOME=/tmp/tw220-gnupg
+            mkdir -p "$GNUPGHOME"
+            chmod 700 "$GNUPGHOME"
+            printf '%s\n' "$TW220_GPG_PRIVATE_KEY" | gpg --batch --import
+            GPG_ARGS=(--gpg-key "$TW220_GPG_FPR")
+          fi
+
+          bash pkg/build-repo.sh "$REPO_DIR" --name tw220 --prune 2 "${GPG_ARGS[@]}"
+
+          if ! gh release view "$DST_TAG" >/dev/null 2>&1; then
+            gh release create "$DST_TAG" \
+              --title "TW220 Pacman Repository (stable, aarch64)" \
+              --notes "Verified stable pacman repository for Robo & Kala / Ntmer TW220 (aarch64)."
+          fi
+
+          EXISTING=$(gh release view "$DST_TAG" --json assets --jq '.assets[].name' || true)
+          for asset in $EXISTING; do
+            if [ ! -f "$REPO_DIR/$asset" ]; then
+              gh release delete-asset "$DST_TAG" "$asset" --yes || true
+            fi
+          done
+
+          gh release upload "$DST_TAG" "$REPO_DIR"/* --clobber
+          echo "Promoted $(ls -1 "$REPO_DIR"/*.pkg.tar.zst | wc -l) packages to $DST_TAG."

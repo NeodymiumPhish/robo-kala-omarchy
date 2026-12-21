@@ -1,0 +1,37 @@
+# Single source of truth for TW220 kernel, out-of-tree modules, and package versions.
+# Sourced by build-all.sh, pkg/build-*.sh, and GitHub Actions workflows.
+
+# Upstream Linux kernel target (tag in git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git)
+KERNEL_TAG=v7.4-rc7
+# Tracked major.minor series for automated stable point-release updates (e.g. 7.4 -> 7.4.1, 7.4.2)
+KERNEL_SERIES=7.4
+# Arch pkgver MUST NOT contain '+' or '-' (GitHub Releases mangles '+' into '.').
+# Convert e.g. v7.4-rc7 -> 7.4rc7, v7.4 -> 7.4.0, v7.4.1 -> 7.4.1.
+KERNEL_PKGVER=7.4rc7
+KERNEL_PKGREL=1
+
+# Out-of-tree v4l2loopback module built alongside linux-tw220
+V4L2LOOPBACK_TAG=v0.15.4
+
+# TW220 userspace / support package versions
+TW220_SUPPORT_PKGVER=1.0.0
+TW220_SUPPORT_PKGREL=1
+
+TW220_KEYRING_PKGVER=20261221
+TW220_KEYRING_PKGREL=1
+
+TW220_SENSORS_PKGVER=3.9
+TW220_SENSORS_PKGREL=1
+IIO_SENSOR_PROXY_TAG=3.9
+
+WVKBD_MOBINTL_PKGVER=0.21
+WVKBD_MOBINTL_PKGREL=1
+
+OMAFACE_TW220_TAG=v1.2.4
+OMAFACE_TW220_PKGVER=1.2.4
+OMAFACE_TW220_PKGREL=1
+
+# GitHub repository hosting the signed [tw220] pacman repository on GitHub Releases
+TW220_REPO_OWNER=NeodymiumPhish
+TW220_REPO_NAME=robo-kala-omarchy
+TW220_REPO_BASE_URL="https://github.com/${TW220_REPO_OWNER}/${TW220_REPO_NAME}/releases/download"

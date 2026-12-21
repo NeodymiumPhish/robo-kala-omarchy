@@ -1,0 +1,143 @@
+name: Check Upstream Linux Kernel
+
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+    inputs:
+      force_tag:
+        description: 'Optional kernel git tag to test (e.g. v7.4.1); leave empty to query kernel.org'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  check-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Query kernel.org releases
+        id: check
+        run: |
+          if [ -n "${{ github.event.inputs.force_tag }}" ]; then
+            TAG="${{ github.event.inputs.force_tag }}"
+            PKGVER=$(python3 -c "import sys; from scripts.check_helper import *; print('')" 2>/dev/null || python3 - "$TAG" <<'PY'
+          import re, sys
+          v = sys.argv[1].lstrip("v")
+          m = re.match(r"^(\d+)\.(\d+)-rc(\d+)$", v)
+          if m:
+              print(f"{m.group(1)}.{m.group(2)}rc{m.group(3)}")
+          elif re.match(r"^(\d+)\.(\d+)$", v):
+              print(f"{v}.0")
+          else:
+              print(v.replace("-", "."))
+          PY
+            )
+            echo "series_tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "series_pkgver=$PKGVER" >> "$GITHUB_OUTPUT"
+            echo "major_tag=" >> "$GITHUB_OUTPUT"
+          else
+            JSON=$(python3 scripts/check-upstream-kernel.py kernel/VERSION)
+            echo "$JSON"
+            echo "series_tag=$(jq -r '.series_update_tag' <<<"$JSON")" >> "$GITHUB_OUTPUT"
+            echo "series_pkgver=$(jq -r '.series_update_pkgver' <<<"$JSON")" >> "$GITHUB_OUTPUT"
+            echo "major_tag=$(jq -r '.major_update_tag' <<<"$JSON")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install cross-compile toolchain
+        if: steps.check.outputs.series_tag != '' || steps.check.outputs.major_tag != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache flex gcc-aarch64-linux-gnu git kmod \
+            libelf-dev libssl-dev python3
+
+      - name: Test series update (apply patches + cross-compile)
+        if: steps.check.outputs.series_tag != ''
+        id: build_series
+        continue-on-error: true
+        env:
+          TARGET_TAG: ${{ steps.check.outputs.series_tag }}
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          echo "Cloning $TARGET_TAG..."
+          if ! git clone --depth 1 --branch "$TARGET_TAG" https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$WORK/linux" 2>/dev/null; then
+            git clone --depth 1 --branch "$TARGET_TAG" https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git "$WORK/linux"
+          fi
+          bash kernel/apply-patches.sh "$WORK/linux" | tee /tmp/series-build.log
+          bash kernel/build.sh "$WORK/linux" | tee -a /tmp/series-build.log
+
+      - name: Open PR for clean series kernel bump
+        if: steps.check.outputs.series_tag != '' && steps.build_series.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ steps.check.outputs.series_tag }}
+          TARGET_PKGVER: ${{ steps.check.outputs.series_pkgver }}
+        run: |
+          set -euo pipefail
+          BRANCH="auto/kernel-${TARGET_TAG}"
+          if gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -qv '^0$'; then
+            echo "PR already open for $BRANCH"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          sed -i -E "s|^KERNEL_TAG=.*|KERNEL_TAG=${TARGET_TAG}|" kernel/VERSION
+          sed -i -E "s|^KERNEL_PKGVER=.*|KERNEL_PKGVER=${TARGET_PKGVER}|" kernel/VERSION
+          sed -i -E "s|^KERNEL_PKGREL=.*|KERNEL_PKGREL=1|" kernel/VERSION
+          sed -i -E "s|^pkgver=.*|pkgver=${TARGET_PKGVER}|" pkg/linux-tw220/PKGBUILD
+          sed -i -E "s|^pkgrel=.*|pkgrel=1|" pkg/linux-tw220/PKGBUILD
+          sed -i -E "s|^_kernel_tag=.*|_kernel_tag=\"${TARGET_TAG}\"|" pkg/linux-tw220/PKGBUILD
+          git add kernel/VERSION pkg/linux-tw220/PKGBUILD
+          git commit -m "kernel: bump upstream Linux to ${TARGET_TAG}"
+          git push -u origin "$BRANCH" --force
+          gh pr create \
+            --title "kernel: bump upstream Linux to ${TARGET_TAG}" \
+            --body "Automated upstream kernel check verified that all TW220 patches apply cleanly and cross-compile (including \`sc8280xp-ntmer-tw220.dtb\` and \`v4l2loopback\`) on **${TARGET_TAG}**.\n\nMerging this PR triggers \`build-repo.yml\` to publish \`linux-tw220-${TARGET_PKGVER}-1\` to \`repo-testing-aarch64\` for hardware boot-testing before promoting to \`stable\`."
+
+      - name: Open issue on series patch/build failure
+        if: steps.check.outputs.series_tag != '' && steps.build_series.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ steps.check.outputs.series_tag }}
+        run: |
+          TITLE="Upstream kernel ${TARGET_TAG} requires patch rebase"
+          if gh issue list --search "in:title \"${TITLE}\"" --state open --json number --jq 'length' | grep -qv '^0$'; then
+            echo "Issue already open for $TITLE"
+            exit 0
+          fi
+          LOG_TAIL=$(tail -n 60 /tmp/series-build.log 2>/dev/null || echo "See workflow logs.")
+          gh issue create \
+            --title "$TITLE" \
+            --body "$(printf 'Automated build failed while applying/compiling TW220 patches on **%s**.\n\n```\n%s\n```\n\nWorkflow run: %s' "$TARGET_TAG" "$LOG_TAIL" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")"
+
+      - name: Check patch compatibility on newer major kernel series
+        if: steps.check.outputs.major_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MAJOR_TAG: ${{ steps.check.outputs.major_tag }}
+        run: |
+          TITLE="New upstream Linux series available: ${MAJOR_TAG}"
+          if gh issue list --search "in:title \"${TITLE}\"" --state open --json number --jq 'length' | grep -qv '^0$'; then
+            echo "Tracking issue already open for $MAJOR_TAG"
+            exit 0
+          fi
+          WORK=$(mktemp -d)
+          git clone --depth 1 --branch "$MAJOR_TAG" https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git "$WORK/linux" || exit 0
+          set +e
+          OUT=$(bash kernel/apply-patches.sh "$WORK/linux" 2>&1)
+          RC=$?
+          set -e
+          STATUS="All patches applied cleanly!"
+          [ "$RC" -ne 0 ] && STATUS="Patch rebase needed (exited $RC)."
+          gh issue create \
+            --title "$TITLE" \
+            --body "$(printf 'New major upstream Linux release **%s** detected.\n\nDry-run patch status: %s\n\n```\n%s\n```' "$MAJOR_TAG" "$STATUS" "$(tail -n 80 <<<"$OUT")")"

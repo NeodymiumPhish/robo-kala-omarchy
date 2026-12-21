@@ -22,9 +22,9 @@ ESP=$(lsblk -nrpo NAME,PARTTYPE /dev/nvme0n1 | awk '$2=="c12a7328-f81f-11d2-ba4b
 [ -b "${ESP:-}" ] || ESP=/dev/nvme0n1p2
 [ -b "$ESP" ] || { echo "missing internal ESP partition on /dev/nvme0n1" >&2; exit 1; }
 
-UKI_SRC=$(ls -1 /usr/share/tw220/tw220-*-omarchy-internal.efi 2>/dev/null | head -n 1 || true)
+UKI_SRC=$(ls -1 /usr/share/tw220/tw220-*-omarchy-internal.efi /usr/share/tw220/tw220-omarchy-internal.efi 2>/dev/null | head -n 1 || true)
 [ -f "$UKI_SRC" ] || { echo "missing internal UKI in /usr/share/tw220/" >&2; exit 1; }
-UKI_NAME=$(basename "$UKI_SRC")
+UKI_NAME="tw220-omarchy-internal.efi"
 
 echo "Target root partition : $TARGET_REAL ($(lsblk -no SIZE "$TARGET_REAL"))"
 echo "Internal ESP          : $ESP ($(lsblk -no SIZE "$ESP"))"
@@ -72,6 +72,19 @@ PARTLABEL=tw220-linux  /     ext4  rw,noatime  0 1
 UUID=$ESP_UUID         /efi  vfat  rw,noatime,umask=0077,nofail  0 2
 EOF
 
+mkdir -p "$MNT_ROOT/etc/tw220"
+cat > "$MNT_ROOT/etc/tw220/uki.conf" <<'EOF'
+# TW220 Unified Kernel Image (UKI) configuration for tw220-rebuild-uki.
+ROOT="PARTLABEL=tw220-linux"
+OS_NAME="Omarchy internal"
+OS_ID="omarchy"
+UKI_NAME="tw220-omarchy-internal.efi"
+FALLBACK_NAME="tw220-omarchy-previous.efi"
+KEYDIR="/etc/tw220/keys"
+ESP="/efi"
+EXTRA_CMDLINE=""
+EOF
+
 echo "==> Installing $UKI_NAME onto internal ESP"
 mount "$ESP" "$MNT_ESP"
 if compgen -G "$MNT_ESP/EFI/Linux/*.efi" >/dev/null; then
@@ -85,6 +98,13 @@ cp "$UKI_SRC" "$MNT_ESP/EFI/Linux/$UKI_NAME"
 src_sha=$(sha256sum "$UKI_SRC" | cut -d' ' -f1)
 dst_sha=$(sha256sum "$MNT_ESP/EFI/Linux/$UKI_NAME" | cut -d' ' -f1)
 [ "$src_sha" = "$dst_sha" ] || { echo "UKI SHA256 mismatch!" >&2; exit 1; }
+if [ -f "$MNT_ESP/loader/loader.conf" ]; then
+	if grep -qE '^[[:space:]]*default[[:space:]]+' "$MNT_ESP/loader/loader.conf"; then
+		sed -i -E "s|^[[:space:]]*default[[:space:]]+.*|default $UKI_NAME|" "$MNT_ESP/loader/loader.conf"
+	else
+		printf 'default %s\n' "$UKI_NAME" >> "$MNT_ESP/loader/loader.conf"
+	fi
+fi
 
 df -h "$MNT_ESP"
 sync

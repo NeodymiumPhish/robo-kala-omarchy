@@ -32,8 +32,13 @@ if command -v omarchy-camera-tuning >/dev/null 2>&1 && pacman -Q gst-plugin-libc
 fi
 
 echo "==> Verifying TW220 ov9234 IR camera"
-sudo /usr/local/bin/tw220-ir-camera prepare
-/usr/local/lib/omaface/omaface-engine probe
+IR_BIN=$(command -v tw220-ir-camera || echo /usr/local/bin/tw220-ir-camera)
+sudo "$IR_BIN" prepare
+if [ -x /usr/lib/omaface/omaface-engine ]; then
+	/usr/lib/omaface/omaface-engine probe
+else
+	/usr/local/lib/omaface/omaface-engine probe
+fi
 
 echo "==> Setting up omaFace (PAM + lock/polkit plugin + omaface-widget)"
 omaface setup

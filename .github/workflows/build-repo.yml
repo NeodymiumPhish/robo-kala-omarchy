@@ -1,0 +1,238 @@
+name: Build & Publish TW220 Pacman Repo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'kernel/**'
+      - 'pkg/**'
+      - 'rootfs/overlay/**'
+      - 'rootfs/omarchy-overlay/**'
+      - 'scripts/tw220-migrate-to-repo.sh'
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Target repository channel'
+        type: choice
+        default: testing
+        options:
+          - testing
+          - stable
+      components:
+        description: 'Which package groups to rebuild'
+        type: choice
+        default: all
+        options:
+          - all
+          - kernel
+          - support
+          - userspace
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.set.outputs.channel }}
+      build_kernel: ${{ steps.set.outputs.build_kernel }}
+      build_support: ${{ steps.set.outputs.build_support }}
+      build_userspace: ${{ steps.set.outputs.build_userspace }}
+      kernel_tag: ${{ steps.set.outputs.kernel_tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: set
+        run: |
+          source kernel/VERSION
+          CH="${{ github.event.inputs.channel || 'testing' }}"
+          COMP="${{ github.event.inputs.components || 'all' }}"
+          echo "channel=$CH" >> "$GITHUB_OUTPUT"
+          echo "kernel_tag=$KERNEL_TAG" >> "$GITHUB_OUTPUT"
+          if [ "$COMP" = "all" ] || [ "$COMP" = "kernel" ]; then echo "build_kernel=true" >> "$GITHUB_OUTPUT"; else echo "build_kernel=false" >> "$GITHUB_OUTPUT"; fi
+          if [ "$COMP" = "all" ] || [ "$COMP" = "support" ]; then echo "build_support=true" >> "$GITHUB_OUTPUT"; else echo "build_support=false" >> "$GITHUB_OUTPUT"; fi
+          if [ "$COMP" = "all" ] || [ "$COMP" = "userspace" ]; then echo "build_userspace=true" >> "$GITHUB_OUTPUT"; else echo "build_userspace=false" >> "$GITHUB_OUTPUT"; fi
+
+  build-kernel:
+    needs: meta
+    if: needs.meta.outputs.build_kernel == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross-compile and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache flex gcc-aarch64-linux-gnu git kmod \
+            libarchive-tools libelf-dev libssl-dev python3 zstd
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: kernel-ccache-${{ needs.meta.outputs.kernel_tag }}-${{ hashFiles('kernel/tw220.config') }}
+          restore-keys: |
+            kernel-ccache-${{ needs.meta.outputs.kernel_tag }}-
+            kernel-ccache-
+
+      - name: Build linux-tw220 package
+        run: |
+          set -euo pipefail
+          source kernel/VERSION
+          mkdir -p "$HOME/rk/pkgs"
+          if ! git clone --depth 1 --branch "$KERNEL_TAG" https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$HOME/rk/linux" 2>/dev/null; then
+            git clone --depth 1 --branch "$KERNEL_TAG" https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git "$HOME/rk/linux"
+          fi
+          bash kernel/apply-patches.sh "$HOME/rk/linux"
+          bash kernel/build.sh "$HOME/rk/linux"
+          bash pkg/build-linux-tw220.sh "$HOME/rk/linux/out" "$HOME/rk/pkgs"
+          ls -lh "$HOME/rk/pkgs"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-kernel
+          path: ~/rk/pkgs/*.pkg.tar.zst
+
+  build-support:
+    needs: meta
+    if: needs.meta.outputs.build_support == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools python3 zstd
+
+      - name: Build tw220-support and tw220-keyring
+        run: |
+          mkdir -p "$HOME/rk/pkgs"
+          bash pkg/build-tw220-support.sh "$HOME/rk/pkgs"
+          bash pkg/build-tw220-keyring.sh "$HOME/rk/pkgs"
+          ls -lh "$HOME/rk/pkgs"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-support
+          path: ~/rk/pkgs/*.pkg.tar.zst
+
+  build-userspace:
+    needs: meta
+    if: needs.meta.outputs.build_userspace == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU user-static & Arch chroot tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            arch-install-scripts binfmt-support curl git libarchive-tools patch \
+            python3 qemu-user-static zstd
+
+      - name: Bootstrap Arch Linux ARM builder chroot and build userspace packages
+        run: |
+          set -euo pipefail
+          CHROOT=/tmp/alarm-builder
+          OUT="$PWD/out-userspace"
+          mkdir -p "$CHROOT" "$OUT"
+          curl -fsSL http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz -o /tmp/alarm.tar.gz
+          sudo bsdtar -xpf /tmp/alarm.tar.gz -C "$CHROOT"
+          sudo mount --bind "$CHROOT" "$CHROOT"
+          sudo cp -L /etc/resolv.conf "$CHROOT/etc/resolv.conf"
+          sudo tee "$CHROOT/etc/pacman.d/mirrorlist" >/dev/null <<'EOF'
+          Server = https://arm-stable-mirror.omarchy.org/$arch/$repo
+          EOF
+          sudo sed -i 's/^CheckSpace/#CheckSpace/' "$CHROOT/etc/pacman.conf"
+          sudo sed -i '/^\[options\]/a DisableSandbox' "$CHROOT/etc/pacman.conf"
+          sudo arch-chroot "$CHROOT" /bin/bash -euo pipefail <<'EOF'
+          pacman -Rdd --noconfirm linux-aarch64 2>/dev/null || true
+          pacman-key --init >/dev/null
+          pacman-key --populate archlinuxarm >/dev/null
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed \
+            base-devel git meson ninja cmake pkgconf json-c \
+            protobuf protobuf-c libqmi libgudev polkit glib2 glib2-devel gobject-introspection \
+            libssc iio-sensor-proxy wayland wayland-protocols cairo pango libxkbcommon scdoc \
+            opencv pam jq python
+          EOF
+          sudo env RK=/tmp/rk bash pkg/build-userspace-pkgs.sh "$CHROOT" "$OUT"
+          sudo umount -R "$CHROOT" || true
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-userspace
+          path: out-userspace/*.pkg.tar.zst
+
+  publish-repo:
+    needs: [meta, build-kernel, build-support, build-userspace]
+    if: always() && (needs.build-kernel.result == 'success' || needs.build-support.result == 'success' || needs.build-userspace.result == 'success') && needs.build-kernel.result != 'failure' && needs.build-support.result != 'failure' && needs.build-userspace.result != 'failure'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      CHANNEL: ${{ needs.meta.outputs.channel }}
+      TW220_GPG_FPR: ${{ secrets.TW220_GPG_FPR }}
+      TW220_GPG_PRIVATE_KEY: ${{ secrets.TW220_GPG_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/new-pkgs
+          merge-multiple: true
+
+      - name: Merge with existing channel packages and rebuild repo DB
+        run: |
+          set -euo pipefail
+          TAG="repo-${CHANNEL}-aarch64"
+          REPO_DIR=/tmp/tw220-repo
+          mkdir -p "$REPO_DIR"
+
+          # Pull existing packages from the channel release so partial rebuilds keep all packages
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release download "$TAG" -p '*.pkg.tar.zst' -p '*.pkg.tar.zst.sig' -D "$REPO_DIR" || true
+          fi
+
+          # Overlay newly built packages (replacing matching filenames)
+          cp -f /tmp/new-pkgs/*.pkg.tar.zst "$REPO_DIR/"
+
+          GPG_ARGS=()
+          if [ -n "${TW220_GPG_PRIVATE_KEY:-}" ] && [ -n "${TW220_GPG_FPR:-}" ]; then
+            export GNUPGHOME=/tmp/tw220-gnupg
+            mkdir -p "$GNUPGHOME"
+            chmod 700 "$GNUPGHOME"
+            printf '%s\n' "$TW220_GPG_PRIVATE_KEY" | gpg --batch --import
+            GPG_ARGS=(--gpg-key "$TW220_GPG_FPR")
+            # Re-sign any newly built packages
+            for f in /tmp/new-pkgs/*.pkg.tar.zst; do
+              rm -f "$REPO_DIR/$(basename "$f").sig"
+            done
+          else
+            echo "::warning::TW220_GPG_PRIVATE_KEY / TW220_GPG_FPR secrets not set; publishing unsigned repo DB."
+          fi
+
+          bash pkg/build-repo.sh "$REPO_DIR" --name tw220 --prune 2 "${GPG_ARGS[@]}"
+
+          # Create release if missing, then sync assets cleanly
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            PRERELEASE_FLAG=()
+            [ "$CHANNEL" = "testing" ] && PRERELEASE_FLAG=(--prerelease)
+            gh release create "$TAG" \
+              --title "TW220 Pacman Repository (${CHANNEL}, aarch64)" \
+              --notes "Automated pacman repository for Robo & Kala / Ntmer TW220 (${CHANNEL} channel)." \
+              "${PRERELEASE_FLAG[@]}"
+          fi
+
+          # Remove pruned/replaced assets from release before uploading fresh set
+          EXISTING=$(gh release view "$TAG" --json assets --jq '.assets[].name' || true)
+          for asset in $EXISTING; do
+            if [ ! -f "$REPO_DIR/$asset" ]; then
+              gh release delete-asset "$TAG" "$asset" --yes || true
+            fi
+          done
+
+          gh release upload "$TAG" "$REPO_DIR"/* --clobber

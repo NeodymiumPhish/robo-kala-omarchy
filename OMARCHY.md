@@ -7,7 +7,7 @@ This documents the pre-configured **Omarchy 4.6 (`stable`, `aarch64`)** build fo
 - **Display scaling (`1.33333x` default + curated presets):** `~/.local/state/omarchy/monitors/settings` is seeded with `1.33333` for `DSI-1`, `tw220-apply-monitor-scales` sets the Omarchy display scale presets to `1x`, `1.25x`, `1.33333x`, `1.6x`, and `2x`, and `/etc/pacman.d/hooks/95-tw220-monitor-scales.hook` reapplies those presets after Omarchy package updates.
 - **[`cryptob1/omarchy-tablet`](https://github.com/cryptob1/omarchy-tablet):** staged offline for `TW220_USER` (default `tw220`) with `wvkbd-mobintl`, `ydotool`, TW220 detachable keyboard `KB051` USB ID (`3499:1001`) in `~/.config/tablet-mode/keyboards`, and `ydotoold-virtual-device` pinned to US QWERTY in `~/.config/hypr/input.lua`. In tablet mode, the left rail buttons map to: `<` (lower-left) = App Back (hold = App Forward), `←` (under volume rocker) = previous workspace, and `→` (below scroll strip) = next workspace.
 - **[`L0adn9/omaface`](https://github.com/L0adn9/omaface):** pre-built with `omaface-tw220-mplane.patch` (`V4L2_CAP_VIDEO_CAPTURE_MPLANE` + `1296x734` `Y16` + `/usr/local/bin/tw220-ir-camera` media pipeline setup), `/etc/omaface/config`, `omaface@.service.d/10-tw220.conf`, and verified ONNX/TFLite models.
-- **Safe package filtering:** Stock Arch/Omarchy kernels, `limine`, and Qualcomm first-boot hooks that overwrite UKIs, pass `clk_ignore_unused`/`pd_ignore_unused`, or blacklist `qcom_q6v5_pas` are intentionally omitted; `IgnorePkg` keeps `pacman -Syu` from replacing the TW220 kernel.
+- **Safe package filtering & `[tw220]` repository:** Stock Arch/Omarchy kernels, `limine`, and Qualcomm first-boot hooks that overwrite UKIs, pass `clk_ignore_unused`/`pd_ignore_unused`, or blacklist `qcom_q6v5_pas` are intentionally omitted and blocked via `IgnorePkg`. All TW220 customizations (`linux-tw220`, `tw220-support`, `tw220-sensors`, `wvkbd-mobintl`, `omaface-tw220`, `tw220-keyring`) are packaged for the `[tw220]` pacman repository with automatic on-device MOK-signed UKI rebuilds and ESP rollback (`95-tw220-uki.hook` -> `tw220-rebuild-uki`). See [`docs/UPDATES.md`](docs/UPDATES.md).
 
 ---
 
@@ -41,9 +41,11 @@ What `tw220-install-to-internal` does:
 1. Refuses to run if `/` is already on `/dev/nvme0n1*`.
 2. Formats `PARTLABEL=tw220-linux` (`ext4`, label `tw220-linux`) and rsyncs the running Omarchy root filesystem onto it.
 3. Writes `/etc/fstab` with `PARTLABEL=tw220-linux` for `/` and the internal ESP UUID for `/efi`.
-4. Backs up any existing `/efi/EFI/Linux/*.efi` files to `/root/efi-backup-*` on the new internal root, removes them from `/efi/EFI/Linux/` so the 260 MiB ESP stays well under capacity, and installs + SHA256-verifies `tw220-7.4.0-rc7-tw220+-omarchy-internal.efi` (never touching `EFI\Microsoft`, `EFI\Boot`, or `EFI\tw220`).
+4. Backs up any existing `/efi/EFI/Linux/*.efi` files to `/root/efi-backup-*` on the new internal root, removes them from `/efi/EFI/Linux/` so the 260 MiB ESP stays well under capacity, writes `/etc/tw220/uki.conf` for `PARTLABEL=tw220-linux`, and installs + SHA256-verifies `tw220-omarchy-internal.efi` (never touching `EFI\Microsoft`, `EFI\Boot`, or `EFI\tw220`).
 
 After it finishes: `sudo reboot`, unplug the USB drive, and select `Omarchy internal` in `systemd-boot`.
+
+To enable automatic on-device signed kernel updates on future `omarchy update` runs, import your enrolled MOK (or generate a per-device MOK) as described in [`docs/UPDATES.md`](docs/UPDATES.md).
 
 ---
 

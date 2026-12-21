@@ -9,6 +9,8 @@ TREE=${1:?usage: $0 /path/to/linux [targets]}
 shift || true
 TARGETS=${*:-"Image modules qcom/sc8280xp-ntmer-tw220.dtb"}
 HERE=$(cd "$(dirname "$0")" && pwd)
+[ -f "$HERE/VERSION" ] && source "$HERE/VERSION"
+V4L2LOOPBACK_TAG=${V4L2LOOPBACK_TAG:-v0.15.4}
 
 export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
 cd "$TREE"
@@ -39,7 +41,7 @@ if [[ " $TARGETS " == *" modules "* ]]; then
 	if [ ! -d "$V4L2LOOPBACK_DIR/.git" ]; then
 		mkdir -p "$(dirname "$V4L2LOOPBACK_DIR")"
 		rm -rf "$V4L2LOOPBACK_DIR"
-		git clone --depth 1 --branch v0.15.4 https://github.com/v4l2loopback/v4l2loopback.git "$V4L2LOOPBACK_DIR"
+		git clone --depth 1 --branch "$V4L2LOOPBACK_TAG" https://github.com/v4l2loopback/v4l2loopback.git "$V4L2LOOPBACK_DIR"
 	fi
 	if compgen -G "$HERE/patches-v4l2loopback/*.patch" >/dev/null; then
 		git -C "$V4L2LOOPBACK_DIR" apply --check "$HERE"/patches-v4l2loopback/*.patch 2>/dev/null &&

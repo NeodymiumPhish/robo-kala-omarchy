@@ -22,6 +22,9 @@ detect_build_user() {
 }
 
 P=$(cd "$(dirname "$0")" && pwd)
+[ -f "$P/kernel/VERSION" ] && source "$P/kernel/VERSION"
+KERNEL_TAG=${KERNEL_TAG:-v7.4-rc7}
+export KERNEL_TAG V4L2LOOPBACK_TAG
 BUILD_USER=${BUILD_USER:-$(detect_build_user)}
 BUILD_HOME=$(getent passwd "$BUILD_USER" | cut -d: -f6 || true)
 BUILD_HOME=${BUILD_HOME:-/home/$BUILD_USER}
@@ -85,10 +88,12 @@ if (( ${#missing_efi[@]} > 0 )); then
 	exit 1
 fi
 
-echo "== patches + kernel"
+echo "== patches + kernel ($KERNEL_TAG)"
 if [ ! -d "$RK/linux/.git" ]; then
-	echo "cloning mainline Linux v7.4-rc7 into $RK/linux"
-	as_user "git clone --depth 1 --branch v7.4-rc7 https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git '$RK/linux'"
+	echo "cloning Linux $KERNEL_TAG into $RK/linux"
+	if ! as_user "git clone --depth 1 --branch '$KERNEL_TAG' https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git '$RK/linux' 2>/dev/null"; then
+		as_user "git clone --depth 1 --branch '$KERNEL_TAG' https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git '$RK/linux'"
+	fi
 fi
 KSRC="$P/kernel"
 [ -d "$KSRC" ] || KSRC="$P/upstream/robo-kala-ntmer-tw220/kernel"
@@ -100,6 +105,10 @@ echo "kernel $KVER"
 echo "== rootfs (snapshot copy so edits during a run can't break it)"
 snap=$(mktemp -d)
 cp -a "$P/rootfs" "$snap/rootfs"
+cp -a "$P/pkg" "$snap/pkg"
+cp -a "$P/scripts" "$snap/scripts"
+mkdir -p "$snap/kernel"
+cp -a "$P/kernel/VERSION" "$P/kernel/tw220.config" "$snap/kernel/" 2>/dev/null || true
 ln -s "$P/upstream" "$snap/upstream"
 ln -s "$P/firmware" "$snap/firmware"
 pub=""
@@ -118,7 +127,7 @@ if [ "$DISTRO" = omarchy ]; then
 	UKI_INT="$RK/tw220-$KVER-omarchy-internal.efi"
 	as_user "OS_NAME='$OS_NAME' OS_ID='$OS_ID' bash '$P/boot/make-uki.sh' '$RK/linux/out' '$ROOTFS/boot/initramfs-$KVER.img' '$UKI_USB'"
 	as_user "ROOT=PARTLABEL=tw220-linux OS_NAME='$OS_NAME internal' OS_ID='$OS_ID' bash '$P/boot/make-uki.sh' '$RK/linux/out' '$ROOTFS/boot/initramfs-$KVER.img' '$UKI_INT'"
-	install -Dm644 -o root -g root "$UKI_INT" "$ROOTFS/usr/share/tw220/$(basename "$UKI_INT")"
+	install -Dm644 -o root -g root "$UKI_INT" "$ROOTFS/usr/share/tw220/tw220-omarchy-internal.efi"
 	if [ -z "$IMG_SIZE" ]; then
 		rootfs_mb=$(du -sm "$ROOTFS" | cut -f1)
 		calc_gb=$(( (rootfs_mb + 4608 + 1023) / 1024 ))

@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/modules/*tw220*/vmlinuz
+Target = usr/lib/modules/*tw220*/dtb/*
+Target = etc/mkinitcpio.conf.d/90-tw220.conf
+Target = usr/lib/firmware/qcom/sc8280xp/Ntmer/tw220/qcadsp8280.mbn
+
+[Action]
+Description = Rebuilding and MOK-signing TW220 Unified Kernel Image...
+When = PostTransaction
+Exec = /usr/local/bin/tw220-rebuild-uki --hook

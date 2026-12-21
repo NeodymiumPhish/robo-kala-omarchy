@@ -39,6 +39,13 @@ TARBALL=${TARBALL:-$DL/alarm/ArchLinuxARM-aarch64-latest.tar.gz}
 TW220_USER=${TW220_USER:-tw220}
 PWHASH_FILE=${PWHASH_FILE:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
+REPO_ROOT=$(cd "$HERE/.." && pwd)
+[ -f "$REPO_ROOT/kernel/VERSION" ] && source "$REPO_ROOT/kernel/VERSION"
+TW220_REPO_CHANNEL=${TW220_REPO_CHANNEL:-stable}
+TW220_REPO_URL=${TW220_REPO_URL:-"${TW220_REPO_BASE_URL:-https://github.com/NeodymiumPhish/robo-kala-omarchy/releases/download}/repo-${TW220_REPO_CHANNEL}-\$arch"}
+TW220_LOCAL_REPO=${TW220_LOCAL_REPO:-$RK/repo/aarch64}
+INSTALL_MOK=${INSTALL_MOK:-0}
+KEYDIR=${KEYDIR:-$RK/keys}
 KVER=$(cat "$KOUT/kernelrelease" 2>/dev/null || true)
 
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
@@ -70,13 +77,9 @@ if [ ! -f "$ROOTFS/etc/arch-release" ]; then
 	bsdtar -xpf "$TARBALL" -C "$ROOTFS"
 fi
 
-# 2. TW220 kernel modules
-if [ -n "$KVER" ] && [ -d "$KOUT/modules/lib/modules/$KVER" ]; then
-	rm -rf "$ROOTFS/usr/lib/modules/$KVER"
-	cp -a "$KOUT/modules/lib/modules/$KVER" "$ROOTFS/usr/lib/modules/"
-	rm -f "$ROOTFS/usr/lib/modules/$KVER/build" "$ROOTFS/usr/lib/modules/$KVER/source"
-else
-	echo "note: no kernel modules yet; skipping modules + initramfs"
+# 2. Validate kernel output (installed below via pacman package linux-tw220)
+if [ -z "$KVER" ] || [ ! -d "$KOUT/modules/lib/modules/$KVER" ]; then
+	echo "note: no kernel modules yet; skipping linux-tw220 + initramfs"
 	KVER=
 fi
 
@@ -112,6 +115,11 @@ EOF
 write_pacman_conf() {
 	local download_user_line="$1"
 	local disable_sandbox_line="$2"
+	local include_tw220_repo="${3:-0}"
+	local tw220_sig="Optional DatabaseOptional"
+	if [ -s "$REPO_ROOT/pkg/tw220-keyring/tw220.gpg" ]; then
+		tw220_sig="Required DatabaseOptional"
+	fi
 	cat > "$ROOTFS/etc/pacman.conf" <<EOF
 # TW220 Omarchy pacman configuration
 [options]
@@ -124,12 +132,22 @@ CheckSpace
 ParallelDownloads = 5
 ${download_user_line}
 ${disable_sandbox_line}
-IgnorePkg = linux-aarch64 linux-omarchy linux-omarchy-headers linux-omarchy-dtbs
+IgnorePkg = linux-aarch64 linux-omarchy linux-omarchy-headers linux-omarchy-dtbs linux-omarchy-efi-signed linux-omarchy-v4l2loopback
 SigLevel = Required DatabaseOptional
 LocalFileSigLevel = Optional
+EOF
+	if [ "$include_tw220_repo" = 1 ]; then
+		cat >> "$ROOTFS/etc/pacman.conf" <<EOF
+
+[tw220]
+SigLevel = ${tw220_sig}
+Server = ${TW220_REPO_URL}
+EOF
+	fi
+	cat >> "$ROOTFS/etc/pacman.conf" <<'EOF'
 
 [omarchy]
-Server = https://pkgs.omarchy.org/stable/\$arch
+Server = https://pkgs.omarchy.org/stable/$arch
 
 [core]
 Include = /etc/pacman.d/mirrorlist
@@ -146,7 +164,7 @@ Include = /etc/pacman.d/mirrorlist
 EOF
 }
 
-write_pacman_conf "# DownloadUser = alpm" "DisableSandbox"
+write_pacman_conf "# DownloadUser = alpm" "DisableSandbox" 0
 
 # 5. Install Omarchy + base + TW220 dependencies inside chroot
 arch-chroot "$ROOTFS" /bin/bash -euo pipefail <<'CHROOT'
@@ -176,7 +194,7 @@ CHROOT
 
 # Enable DownloadUser = alpm once pacman upgrade provides alpm
 if arch-chroot "$ROOTFS" id alpm >/dev/null 2>&1; then
-	write_pacman_conf "DownloadUser = alpm" "DisableSandbox"
+	write_pacman_conf "DownloadUser = alpm" "DisableSandbox" 0
 fi
 
 arch-chroot "$ROOTFS" /bin/bash -euo pipefail <<'CHROOT'
@@ -208,7 +226,7 @@ extra_pkgs=(
 	libcamera libcamera-ipa libcamera-tools pipewire-libcamera
 	gst-plugin-libcamera gst-plugins-good python-gobject
 	vulkan-freedreno linux-firmware-qcom
-	alsa-ucm-conf alsa-utils lsp-plugins-lv2 brightnessctl i2c-tools usbutils pciutils dtc mokutil
+	alsa-ucm-conf alsa-utils lsp-plugins-lv2 brightnessctl i2c-tools usbutils pciutils dtc mokutil sbsigntools
 	python jq meson ninja cmake protobuf protobuf-c libqmi libgudev polkit glib2 glib2-devel gobject-introspection
 	wayland wayland-protocols cairo pango libxkbcommon scdoc
 	rsync parted gptfdisk iio-sensor-proxy ufw ufw-docker
@@ -257,103 +275,50 @@ fi
 pacman -D --asexplicit opencv >/dev/null 2>&1 || true
 CHROOT
 
-# 6. depmod for TW220 kernel modules
+# 6-8. Build and install pacman-managed TW220 packages (linux-tw220, tw220-support,
+#      tw220-sensors, wvkbd-mobintl, omaface-tw220, and optional tw220-keyring).
+echo "==> Building TW220 pacman packages into $TW220_LOCAL_REPO"
+mkdir -p "$TW220_LOCAL_REPO"
 if [ -n "$KVER" ]; then
-	arch-chroot "$ROOTFS" depmod "$KVER"
+	bash "$REPO_ROOT/pkg/build-linux-tw220.sh" "$KOUT" "$TW220_LOCAL_REPO"
 fi
+bash "$REPO_ROOT/pkg/build-tw220-support.sh" "$TW220_LOCAL_REPO"
+bash "$REPO_ROOT/pkg/build-tw220-keyring.sh" "$TW220_LOCAL_REPO"
+bash "$REPO_ROOT/pkg/build-userspace-pkgs.sh" "$ROOTFS" "$TW220_LOCAL_REPO"
+bash "$REPO_ROOT/pkg/build-repo.sh" "$TW220_LOCAL_REPO" --name tw220 --chroot "$ROOTFS"
 
-# 7. Native ARM64 builds (hexagonrpc, libssc, iio-sensor-proxy SSC, wvkbd-mobintl)
-mkdir -p "$ROOTFS/etc/ld.so.conf.d"
-cat > "$ROOTFS/etc/ld.so.conf.d/local.conf" <<'EOF'
-/usr/local/lib
-/usr/local/lib64
-EOF
+# Clean any legacy unpackaged copies on incremental rootfs rebuilds before pacman -U
+rm -rf "$ROOTFS/usr/local/lib/omaface" "$ROOTFS/usr/local/share/omaface" "$ROOTFS/usr/local/src/omaface" \
+	"$ROOTFS/usr/local/bin/omaface" "$ROOTFS/etc/pacman.d/hooks/omaface.hook" \
+	"$ROOTFS/etc/systemd/system/omaface.socket" "$ROOTFS/etc/systemd/system/omaface@.service" \
+	"$ROOTFS/etc/systemd/system/omaface@.service.d" "$ROOTFS/etc/tmpfiles.d/omaface.conf" \
+	"$ROOTFS/etc/pacman.d/hooks/95-tw220-monitor-scales.hook" \
+	"$ROOTFS/etc/pacman.d/hooks/95-tw220-uki.hook" \
+	"$ROOTFS/usr/local/bin/wvkbd-mobintl" "$ROOTFS/usr/local/bin/hexagonrpcd" \
+	"$ROOTFS/usr/local/libexec/iio-sensor-proxy"
+rm -f "$ROOTFS"/usr/local/bin/tw220-* "$ROOTFS"/usr/local/lib/libhexagonrpc* "$ROOTFS"/usr/local/lib/libssc*
+[ -n "$KVER" ] && rm -rf "$ROOTFS/usr/lib/modules/$KVER"
 
-rm -rf "$ROOTFS/var/cache/tw220-build/src-build"
-mkdir -p "$ROOTFS/var/cache/tw220-build/src-build" "$SRC"
-declare -A sensor_repos=(
-	[hexagonrpc]="https://github.com/linux-msm/hexagonrpc.git"
-	[libssc]="https://codeberg.org/DylanVanAssche/libssc.git"
-	[iio-sensor-proxy]="https://gitlab.freedesktop.org/hadess/iio-sensor-proxy.git"
-)
-for repo in hexagonrpc libssc iio-sensor-proxy; do
-	if [ ! -d "$SRC/$repo/.git" ]; then
-		rm -rf "$SRC/$repo"
-		if [ "$repo" = iio-sensor-proxy ]; then
-			git clone --depth 1 --branch 3.9 "${sensor_repos[$repo]}" "$SRC/$repo"
-		else
-			git clone --depth 1 "${sensor_repos[$repo]}" "$SRC/$repo"
-		fi
-	fi
-	cp -a "$SRC/$repo" "$ROOTFS/var/cache/tw220-build/src-build/$repo"
-	rm -rf "$ROOTFS/var/cache/tw220-build/src-build/$repo/build"
-done
-
-if [ ! -d "$DL/wvkbd/.git" ]; then
-	rm -rf "$DL/wvkbd"
-	git clone --depth 1 https://github.com/jjsullivan5196/wvkbd "$DL/wvkbd"
-fi
-cp -a "$DL/wvkbd" "$ROOTFS/var/cache/tw220-build/src-build/wvkbd"
+mkdir -p "$ROOTFS/var/cache/tw220-local-pkgs"
+rm -f "$ROOTFS/var/cache/tw220-local-pkgs/"*
+cp -a "$TW220_LOCAL_REPO"/*.pkg.tar.zst "$ROOTFS/var/cache/tw220-local-pkgs/"
 
 arch-chroot "$ROOTFS" /bin/bash -euo pipefail <<'CHROOT'
-export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig
-
-cd /var/cache/tw220-build/src-build/hexagonrpc
-meson setup build --prefix=/usr/local --libdir=lib
-ninja -C build install
-ldconfig
-
-cd /var/cache/tw220-build/src-build/libssc
-meson setup build --prefix=/usr/local --libdir=lib
-ninja -C build install
-ldconfig
-
-cd /var/cache/tw220-build/src-build/iio-sensor-proxy
-meson setup build --prefix=/usr/local --libdir=lib --libexecdir=libexec \
-	-Dssc-support=enabled -Dgtk-tests=false -Dgtk_doc=false -Dtests=false
-if pacman -Q iio-sensor-proxy >/dev/null 2>&1; then
-	ninja -C build src/iio-sensor-proxy
-	install -Dm0755 build/src/iio-sensor-proxy /usr/local/libexec/iio-sensor-proxy
-else
-	ninja -C build install
+shopt -s nullglob
+pkgs=(/var/cache/tw220-local-pkgs/*.pkg.tar.zst)
+pacman -U --noconfirm --overwrite '/usr/share/omarchy/*' --overwrite '/usr/share/alsa/ucm2/Ntmer/*' "${pkgs[@]}"
+if [ -x /usr/bin/tw220-apply-monitor-scales ]; then
+	/usr/bin/tw220-apply-monitor-scales
 fi
-
-cd /var/cache/tw220-build/src-build/wvkbd
-make LAYOUT=mobintl clean wvkbd-mobintl
-install -Dm0755 wvkbd-mobintl /usr/local/bin/wvkbd-mobintl
-ldconfig
 CHROOT
-rm -rf "$ROOTFS/var/cache/tw220-build/src-build"
+rm -rf "$ROOTFS/var/cache/tw220-local-pkgs"
 
-# 8. Copy TW220 overlays (base hardware + Omarchy specifics)
-apply_overlay() {
-	local src="$1"
-	[ -d "$src" ] || return 0
-	cp -r --no-preserve=mode,ownership "$src/." "$ROOTFS/"
-	( cd "$src" && find . -mindepth 1 -type d ) | while read -r d; do
-		chown root:root "$ROOTFS/$d"
-		chmod 755 "$ROOTFS/$d"
-	done
-	( cd "$src" && find . -type f ) | while read -r f; do
-		chown root:root "$ROOTFS/$f"
-		chmod 644 "$ROOTFS/$f"
-	done
-}
-apply_overlay "$HERE/overlay"
-apply_overlay "$HERE/omarchy-overlay"
-if compgen -G "$ROOTFS/usr/local/bin/*" >/dev/null; then
-	chmod 755 "$ROOTFS"/usr/local/bin/*
-fi
-# Ensure shell/script/config files copied from NTFS have LF line endings
-find "$ROOTFS/usr/local/bin" "$ROOTFS/etc/systemd/system" "$ROOTFS/etc/systemd/user" "$ROOTFS/etc/omaface" \
-	"$ROOTFS/etc/modules-load.d" "$ROOTFS/etc/modprobe.d" "$ROOTFS/etc/udev/rules.d" "$ROOTFS/etc/pacman.d/hooks" \
-	"$ROOTFS/etc/wireplumber/wireplumber.conf.d" "$ROOTFS/usr/share/alsa/ucm2/Ntmer" \
-	"$ROOTFS/usr/share/omarchy/default/audio/tunings/ntmer-tw220" \
-	"$ROOTFS/usr/share/omarchy/default/camera/tunings/ntmer-tw220" \
-	"$ROOTFS/usr/local/share/tw220" -type f -exec sed -i 's/\r$//' {} + 2>/dev/null || true
-
-if [ -x "$ROOTFS/usr/local/bin/tw220-apply-monitor-scales" ]; then
-	arch-chroot "$ROOTFS" /usr/local/bin/tw220-apply-monitor-scales
+# Optionally copy build-host MOK into the rootfs for personal single-user builds only
+if [ "$INSTALL_MOK" = 1 ] && [ -f "$KEYDIR/MOK.key" ] && [ -f "$KEYDIR/MOK.crt" ]; then
+	install -d -m700 -o root -g root "$ROOTFS/etc/tw220/keys"
+	install -m600 -o root -g root "$KEYDIR/MOK.key" "$ROOTFS/etc/tw220/keys/MOK.key"
+	install -m644 -o root -g root "$KEYDIR/MOK.crt" "$ROOTFS/etc/tw220/keys/MOK.crt"
+	[ -f "$KEYDIR/MOK.cer" ] && install -m644 -o root -g root "$KEYDIR/MOK.cer" "$ROOTFS/etc/tw220/keys/MOK.cer"
 fi
 
 # 9. Wi-Fi board-2.bin
@@ -551,45 +516,8 @@ if [ -n "$PUBKEY" ] && [ -f "$PUBKEY" ]; then
 	install -m600 -o "$uid" -g "$gid" "$PUBKEY" "$ROOTFS/home/$TW220_USER/.ssh/authorized_keys"
 fi
 
-# 12. Build and install patched L0adn9/omaface
-if [ ! -d "$DL/omaface/.git" ]; then
-	rm -rf "$DL/omaface"
-	git clone --depth 1 https://github.com/L0adn9/omaface "$DL/omaface"
-fi
-mkdir -p "$DL/omaface-models"
-cp "$DL/omaface/models/SHA256SUMS" "$DL/omaface-models/"
-while read -r sum name; do
-	[ -n "$sum" ] || continue
-	if [ ! -f "$DL/omaface-models/$name" ] || [ "$(sha256sum "$DL/omaface-models/$name" | cut -d' ' -f1)" != "$sum" ]; then
-		url=$(awk -v n="$name" '$1 == n { print $2 }' "$DL/omaface/models/URLS")
-		[ -n "$url" ] || { echo "missing URL for omaface model $name" >&2; exit 1; }
-		echo "Downloading omaFace model $name..."
-		curl -fsSL "$url" -o "$DL/omaface-models/$name.part"
-		mv "$DL/omaface-models/$name.part" "$DL/omaface-models/$name"
-	fi
-done < "$DL/omaface/models/SHA256SUMS"
-( cd "$DL/omaface-models" && sha256sum -c --quiet SHA256SUMS )
-
-rm -rf "$ROOTFS/var/cache/tw220-build/omaface-build" "$ROOTFS/var/cache/tw220-build/omaface-models"
-mkdir -p "$ROOTFS/var/cache/tw220-build"
-cp -a "$DL/omaface" "$ROOTFS/var/cache/tw220-build/omaface-build"
-cp -a "$DL/omaface-models" "$ROOTFS/var/cache/tw220-build/omaface-models"
-sed -i 's/\r$//' "$ROOTFS/usr/local/share/tw220/patches/omaface-tw220-mplane.patch"
-patch -d "$ROOTFS/var/cache/tw220-build/omaface-build" -p1 < "$ROOTFS/usr/local/share/tw220/patches/omaface-tw220-mplane.patch"
-
-arch-chroot "$ROOTFS" /bin/bash -euo pipefail <<'CHROOT'
-make -C /var/cache/tw220-build/omaface-build/engine PREFIX=/usr/local clean all
-bash /var/cache/tw220-build/omaface-build/system/install-root.sh /var/cache/tw220-build/omaface-build /var/cache/tw220-build/omaface-build/engine /var/cache/tw220-build/omaface-models
-systemctl enable omaface.socket >/dev/null
-CHROOT
-rm -rf "$ROOTFS/var/cache/tw220-build"
-
-# Re-assert TW220 omaFace config & drop-in
-install -Dm644 "$HERE/omarchy-overlay/etc/omaface/config" "$ROOTFS/etc/omaface/config"
-sed -i 's/\r$//' "$ROOTFS/etc/omaface/config"
-install -Dm644 "$HERE/omarchy-overlay/etc/systemd/system/omaface@.service.d/10-tw220.conf" \
-	"$ROOTFS/etc/systemd/system/omaface@.service.d/10-tw220.conf"
-sed -i 's/\r$//' "$ROOTFS/etc/systemd/system/omaface@.service.d/10-tw220.conf"
+# 12. Ensure omaface.socket is enabled (omaface-tw220 package already installed in step 6-8)
+arch-chroot "$ROOTFS" systemctl enable omaface.socket >/dev/null 2>&1 || true
 
 # 13. Stage cryptob1/omarchy-tablet offline for TW220_USER (finished inside live session via tw220-omarchy-firstboot)
 if [ ! -d "$DL/omarchy-tablet/.git" ]; then
@@ -645,22 +573,8 @@ fi
 
 chown -R "$uid:$gid" "$USER_HOME"
 
-# 14. Slim mkinitcpio initramfs (without autodetect or plymouth/btrfs bloat)
-mkdir -p "$ROOTFS/etc/mkinitcpio.conf.d" "$ROOTFS/boot"
-cat > "$ROOTFS/etc/mkinitcpio.conf.d/90-tw220.conf" <<'EOF'
-MODULES=(phy_qcom_snps_femto_v2 phy_qcom_qmp_combo phy_qcom_qmp_usb phy_qcom_qmp_pcie
-	onboard_usb_dev typec gpio_sbu_mux
-	qrtr qrtr_smd qcom_glink_smem qcom_pdr_msg pdr_interface qcom_pd_mapper
-	qcom_sysmon qcom_q6v5_pas pmic_glink pmic_glink_altmode ucsi_glink typec_ucsi
-	qcom_battmgr nvme pwrseq_qcom_wcn pci_pwrctrl_pwrseq)
-# USB-C / VBUS / battery need ADSP; keep qccdsp8280.mbn and qcslpi8280.mbn out of initramfs.
-FILES=(/usr/lib/firmware/qcom/sc8280xp/Ntmer/tw220/qcadsp8280.mbn
-	/usr/lib/firmware/qcom/sc8280xp/Ntmer/tw220/adspr.jsn
-	/usr/lib/firmware/qcom/sc8280xp/Ntmer/tw220/adspua.jsn
-	/usr/lib/firmware/qcom/sc8280xp/Ntmer/tw220/battmgr.jsn)
-HOOKS=(base udev modconf keyboard block filesystems fsck)
-COMPRESSION="zstd"
-EOF
+# 14. Build slim mkinitcpio initramfs (/etc/mkinitcpio.conf.d/90-tw220.conf is owned by tw220-support)
+mkdir -p "$ROOTFS/boot"
 
 if [ -n "$KVER" ]; then
 	arch-chroot "$ROOTFS" mkinitcpio -k "$KVER" -c /etc/mkinitcpio.conf.d/90-tw220.conf -g "/boot/initramfs-$KVER.img"
@@ -678,7 +592,7 @@ else
 	echo "rootfs packages ready; rerun after the kernel build for modules + initramfs"
 fi
 
-# 15. Configure runtime pacman sandbox based on kernel Landlock support and clear package cache
+# 15. Configure runtime pacman sandbox + [tw220] repo stanza and clear package cache
 SANDBOX_LINE="DisableSandboxFilesystem"
 KCFG_REF="$HERE/../kernel/tw220.config"
 [ -f "$KCFG_REF" ] || KCFG_REF="$HERE/../upstream/robo-kala-ntmer-tw220/kernel/tw220.config"
@@ -686,8 +600,8 @@ if [ -f "$KCFG_REF" ] && grep -q '^CONFIG_SECURITY_LANDLOCK=y$' "$KCFG_REF"; the
 	SANDBOX_LINE="# Sandbox enabled on native hardware"
 fi
 if arch-chroot "$ROOTFS" id alpm >/dev/null 2>&1; then
-	write_pacman_conf "DownloadUser = alpm" "$SANDBOX_LINE"
+	write_pacman_conf "DownloadUser = alpm" "$SANDBOX_LINE" 1
 else
-	write_pacman_conf "# DownloadUser = alpm" "$SANDBOX_LINE"
+	write_pacman_conf "# DownloadUser = alpm" "$SANDBOX_LINE" 1
 fi
 rm -rf "$ROOTFS/var/cache/pacman/pkg/"* "$ROOTFS/var/cache/tw220-build" "$ROOTFS/tmp/"*
