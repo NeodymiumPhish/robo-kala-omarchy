@@ -171,21 +171,32 @@ echo "==> Installing [tw220] packages: ${PKGS[*]}"
 pacman -S --noconfirm --needed \
 	--overwrite '/usr/lib/modules/*tw220*/*' \
 	--overwrite '/usr/share/alsa/ucm2/Ntmer/*' \
-	--overwrite '/usr/share/alsa/ucm2/conf.d/sc8280xp/NtmerCorporation-TW220.conf' \
+	--overwrite '/usr/share/alsa/ucm2/conf.d/sc8280xp/NtmerCorporation-TW220*' \
 	--overwrite '/usr/share/omarchy/default/audio/tunings/ntmer-tw220/*' \
 	--overwrite '/usr/share/omarchy/default/camera/tunings/ntmer-tw220/*' \
+	--overwrite '/usr/share/tw220/*' \
+	--overwrite '/etc/mkinitcpio.conf.d/90-tw220.conf' \
+	--overwrite '/etc/wireplumber/wireplumber.conf.d/50-tw220-cameras.conf' \
+	--overwrite '/etc/omaface/config' \
 	--overwrite '/etc/udev/rules.d/*tw220*' \
 	--overwrite '/etc/modules-load.d/tw220-*' \
 	--overwrite '/etc/modprobe.d/tw220-*' \
 	--overwrite '/etc/systemd/zram-generator.conf' \
 	--overwrite '/usr/share/polkit-1/actions/local.omaface.policy' \
 	--overwrite '/usr/share/sddm/themes/omaface/*' \
+	--overwrite '/usr/share/applications/omaface.desktop' \
+	--overwrite '/usr/share/icons/hicolor/scalable/apps/omaface.svg' \
 	"${PKGS[@]}"
 
 # Restore preserved omaface config if pacman created a .pacnew or touched it
 if [ -f "$BAK/omaface-config" ]; then
 	install -Dm644 "$BAK/omaface-config" /etc/omaface/config
 fi
+
+# Update any existing PAM / polkit references from legacy /usr/local/lib/omaface -> /usr/lib/omaface
+for pamf in /etc/pam.d/sudo /etc/pam.d/polkit-1 /etc/pam.d/hyprlock /etc/pam.d/sddm /etc/pam.d/greetd; do
+	[ -f "$pamf" ] && sed -i 's|/usr/local/lib/omaface/omaface-pam|/usr/lib/omaface/omaface-pam|g' "$pamf"
+done
 
 systemctl daemon-reload || true
 systemctl enable --now omaface.socket >/dev/null 2>&1 || true
