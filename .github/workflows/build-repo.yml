@@ -125,12 +125,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install QEMU user-static & Arch chroot tools
+      - name: Install QEMU user-binfmt & Arch chroot tools
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             arch-install-scripts binfmt-support curl git libarchive-tools patch \
-            python3 qemu-user-static zstd
+            python3 zstd
+          sudo apt-get install -y qemu-user-binfmt || sudo apt-get install -y qemu-user-static
 
       - name: Bootstrap Arch Linux ARM builder chroot and build userspace packages
         run: |
