@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Persistent /dev/uinput virtual pointer daemon for omarchy-tablet's on-screen trackpad.
+
+Reads newline-delimited commands on stdin (from Quickshell Process) so cursor
+movement and two-finger scrolling run at full touch refresh rate with zero
+per-event subprocess overhead. Automatically releases held buttons and destroys
+the uinput device when stdin closes or the process receives SIGTERM/SIGINT.
+
+Commands:
+  m <dx> <dy>           Relative pointer motion (floats allowed; fractional remainder kept)
+  w <dx> <dy>           Scroll delta in hi-res units (120 = 1 notch; +dy = scroll up, +dx = right)
+  c left|right|middle   Click button
+  d left|right|middle   Press and hold button
+  u left|right|middle   Release button
+  reset                 Release any held buttons and clear fractional accumulators
+"""
+import fcntl
+import os
+import signal
+import struct
+import sys
+import time
+
+# Linux input / uinput constants (64-bit / aarch64 + x86_64)
+EV_SYN = 0x00
+EV_KEY = 0x01
+EV_REL = 0x02
+
+SYN_REPORT = 0x00
+
+BTN_LEFT = 0x110
+BTN_RIGHT = 0x111
+BTN_MIDDLE = 0x112
+
+REL_X = 0x00
+REL_Y = 0x01
+REL_HWHEEL = 0x06
+REL_WHEEL = 0x08
+REL_WHEEL_HI_RES = 0x0B
+REL_HWHEEL_HI_RES = 0x0C
+
+INPUT_PROP_POINTER = 0x00
+BUS_VIRTUAL = 0x06
+
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503  # _IOW('U', 3, struct uinput_setup[92])
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_RELBIT = 0x40045566
+UI_SET_PROPBIT = 0x4004556E
+
+BUTTONS = {
+    "left": BTN_LEFT,
+    "right": BTN_RIGHT,
+    "middle": BTN_MIDDLE,
+}
+
+
+def pack_event(ev_type: int, code: int, value: int) -> bytes:
+    now = time.monotonic()
+    sec = int(now)
+    usec = int((now - sec) * 1_000_000)
+    return struct.pack("qqHHi", sec, usec, ev_type, code, int(value))
+
+
+class VirtualTrackpad:
+    def __init__(self) -> None:
+        self.fd = os.open("/dev/uinput", os.O_WRONLY)
+        self.held: set[int] = set()
+        self.rem_x = 0.0
+        self.rem_y = 0.0
+        self.wheel_x = 0.0
+        self.wheel_y = 0.0
+        self.created = False
+        try:
+            for ev in (EV_SYN, EV_KEY, EV_REL):
+                fcntl.ioctl(self.fd, UI_SET_EVBIT, ev)
+            for key in (BTN_LEFT, BTN_RIGHT, BTN_MIDDLE):
+                fcntl.ioctl(self.fd, UI_SET_KEYBIT, key)
+            for rel in (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES):
+                fcntl.ioctl(self.fd, UI_SET_RELBIT, rel)
+            fcntl.ioctl(self.fd, UI_SET_PROPBIT, INPUT_PROP_POINTER)
+
+            name = b"omarchy-tablet-trackpad"
+            setup = struct.pack("HHHH80sI", BUS_VIRTUAL, 0x1D6B, 0x5450, 1, name, 0)
+            fcntl.ioctl(self.fd, UI_DEV_SETUP, setup)
+            fcntl.ioctl(self.fd, UI_DEV_CREATE)
+            self.created = True
+        except Exception:
+            os.close(self.fd)
+            raise
+
+    def emit(self, events: list[tuple[int, int, int]]) -> None:
+        if not events:
+            return
+        buf = bytearray()
+        for ev_type, code, value in events:
+            buf += pack_event(ev_type, code, value)
+        buf += pack_event(EV_SYN, SYN_REPORT, 0)
+        os.write(self.fd, buf)
+
+    def move(self, dx: float, dy: float) -> None:
+        self.rem_x += dx
+        self.rem_y += dy
+        ix = int(self.rem_x)
+        iy = int(self.rem_y)
+        self.rem_x -= ix
+        self.rem_y -= iy
+        events = []
+        if ix:
+            events.append((EV_REL, REL_X, ix))
+        if iy:
+            events.append((EV_REL, REL_Y, iy))
+        self.emit(events)
+
+    def wheel(self, dx: float, dy: float) -> None:
+        events = []
+        hix = int(round(dx))
+        hiy = int(round(dy))
+        if hix:
+            events.append((EV_REL, REL_HWHEEL_HI_RES, hix))
+            self.wheel_x += hix
+            notches_x = int(self.wheel_x / 120.0)
+            if notches_x:
+                self.wheel_x -= notches_x * 120.0
+                events.append((EV_REL, REL_HWHEEL, notches_x))
+        if hiy:
+            events.append((EV_REL, REL_WHEEL_HI_RES, hiy))
+            self.wheel_y += hiy
+            notches_y = int(self.wheel_y / 120.0)
+            if notches_y:
+                self.wheel_y -= notches_y * 120.0
+                events.append((EV_REL, REL_WHEEL, notches_y))
+        self.emit(events)
+
+    def down(self, btn: int) -> None:
+        if btn in self.held:
+            return
+        self.held.add(btn)
+        self.emit([(EV_KEY, btn, 1)])
+
+    def up(self, btn: int) -> None:
+        if btn not in self.held:
+            return
+        self.held.discard(btn)
+        self.emit([(EV_KEY, btn, 0)])
+
+    def click(self, btn: int) -> None:
+        self.emit([(EV_KEY, btn, 1)])
+        time.sleep(0.015)
+        self.emit([(EV_KEY, btn, 0)])
+
+    def reset(self) -> None:
+        if self.held:
+            events = [(EV_KEY, btn, 0) for btn in list(self.held)]
+            self.held.clear()
+            self.emit(events)
+        self.rem_x = 0.0
+        self.rem_y = 0.0
+        self.wheel_x = 0.0
+        self.wheel_y = 0.0
+
+    def close(self) -> None:
+        try:
+            self.reset()
+        except OSError:
+            pass
+        if self.created:
+            try:
+                fcntl.ioctl(self.fd, UI_DEV_DESTROY)
+            except OSError:
+                pass
+            self.created = False
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+def main() -> int:
+    pad = VirtualTrackpad()
+
+    def _stop(_signum, _frame):
+        pad.close()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    try:
+        for raw in sys.stdin:
+            parts = raw.strip().split()
+            if not parts:
+                continue
+            cmd = parts[0]
+            try:
+                if cmd == "m" and len(parts) >= 3:
+                    pad.move(float(parts[1]), float(parts[2]))
+                elif cmd == "w" and len(parts) >= 3:
+                    pad.wheel(float(parts[1]), float(parts[2]))
+                elif cmd == "c" and len(parts) >= 2 and parts[1] in BUTTONS:
+                    pad.click(BUTTONS[parts[1]])
+                elif cmd == "d" and len(parts) >= 2 and parts[1] in BUTTONS:
+                    pad.down(BUTTONS[parts[1]])
+                elif cmd == "u" and len(parts) >= 2 and parts[1] in BUTTONS:
+                    pad.up(BUTTONS[parts[1]])
+                elif cmd == "reset":
+                    pad.reset()
+            except (ValueError, OSError):
+                continue
+    finally:
+        pad.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

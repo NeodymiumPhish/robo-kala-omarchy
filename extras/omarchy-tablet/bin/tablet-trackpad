@@ -1,0 +1,31 @@
+#!/bin/bash
+# tablet-trackpad — show/hide/toggle the omarchy-tablet on-screen trackpad.
+# Writes to $XDG_RUNTIME_DIR/tablet-mode/trackpad, watched by tablet.rail/Main.qml.
+set -euo pipefail
+
+dir="${XDG_RUNTIME_DIR:-/tmp}/tablet-mode"
+file="$dir/trackpad"
+mkdir -p "$dir"
+
+cur="0"
+[ -r "$file" ] && cur=$(tr -dc '01' < "$file")
+[ -z "$cur" ] && cur="0"
+
+case "${1:-toggle}" in
+  show|on|1)
+    printf '1\n' > "$file"
+    ;;
+  hide|off|0)
+    printf '0\n' > "$file"
+    ;;
+  toggle)
+    if [ "$cur" = "1" ]; then printf '0\n' > "$file"; else printf '1\n' > "$file"; fi
+    ;;
+  status)
+    if [ "$cur" = "1" ]; then echo "shown"; else echo "hidden"; fi
+    ;;
+  *)
+    echo "usage: tablet-trackpad show|hide|toggle|status" >&2
+    exit 2
+    ;;
+esac
