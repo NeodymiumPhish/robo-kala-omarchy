@@ -62,13 +62,13 @@ fi
 
 # Detect chroot / image-build environment when invoked from pacman hook
 in_chroot() {
+	[ ! -d /run/systemd/system ] && return 0
 	if [ -r /proc/1/root ] && [ -r / ]; then
 		local r1 r2
-		r1=$(stat -c '%d:%i' /proc/1/root 2>/dev/null || true)
-		r2=$(stat -c '%d:%i' / 2>/dev/null || true)
+		r1=$(stat -L -c '%d:%i' /proc/1/root 2>/dev/null || true)
+		r2=$(stat -L -c '%d:%i' / 2>/dev/null || true)
 		[ -n "$r1" ] && [ -n "$r2" ] && [ "$r1" != "$r2" ] && return 0
 	fi
-	[ ! -d /run/systemd/system ] && return 0
 	return 1
 }
 
