@@ -629,6 +629,21 @@ Item {
   // `tablet-mode keyboard split|full`: this one, or the full-width wvkbd
   // (which the lock screen always uses; hold the rail's keyboard button for it).
   property string keyboardPref: "split"
+  property string kbSizePref: "normal"
+  readonly property real kbScale: kbSizePref.trim() === "large" ? 1.25
+    : (kbSizePref.trim() === "xl" ? 1.45 : (kbSizePref.trim() === "xxl" ? 1.60 : 1.0))
+  function setKbSize(v) {
+    kbSizePref = v
+    run(["sh", "-c", 'mkdir -p "$1" && printf "%s\n" "$2" > "$1/kb-size"', "sh", stateDir, v])
+  }
+  FileView {
+    path: root.stateDir + "/kb-size"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: root.kbSizePref = text()
+    onLoadFailed: root.kbSizePref = "normal"
+  }
   property bool kbOpen: false
   // On the lock screen: bin/tablet-osk raises it there (the state file below)
   // when a locked tablet is touched, and the Hyprland fragment lets this
@@ -4277,12 +4292,13 @@ Item {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
     anchors { bottom: true; left: true; right: true }   // the rails' own reserved space insets it
-    readonly property int keyW: 56
-    readonly property int keyH: 46
-    readonly property int gap: 6
+    readonly property int gap: Math.round(6 * root.kbScale)
+    readonly property int keyW: Math.min(Math.round(56 * root.kbScale), width > 0 ? Math.floor((width - 36 - 10 * gap) / 12) : 96)
+    readonly property int keyH: Math.round(46 * root.kbScale)
     readonly property int sideW: 6 * keyW + 5 * gap
     // What is left between the two letter blocks, shared out over eleven keys.
-    readonly property int midUnit: Math.min(44, Math.floor((width - 2 * sideW - 52 - 10 * gap) / 11))
+    readonly property int midUnit: Math.min(Math.round(44 * root.kbScale), Math.floor((width - 2 * sideW - 52 - 10 * gap) / 11))
+    readonly property int stackedMidUnit: Math.min(Math.round(44 * root.kbScale), width > 0 ? Math.floor((width - 20 - 10 * gap) / 11) : 64)
     // Upright there is no room between them: the digits and symbols go above.
     readonly property bool stacked: midUnit < 32
     implicitHeight: (stacked ? 8 : 4) * (keyH + gap) + 16
@@ -4304,7 +4320,7 @@ Item {
     Repeater {
       model: [
         { rows: root.kbLeft, side: "left", unit: kbWin.keyW },
-        { rows: root.kbMiddle, side: "middle", unit: kbWin.stacked ? 44 : kbWin.midUnit },
+        { rows: root.kbMiddle, side: "middle", unit: kbWin.stacked ? kbWin.stackedMidUnit : kbWin.midUnit },
         { rows: root.kbRight, side: "right", unit: kbWin.keyW }
       ]
       Column {
@@ -4331,7 +4347,7 @@ Item {
                 corner: Math.min(root.corner, 0.28)
                 wide: block.modelData.unit * (modelData.w || 1) + kbWin.gap * ((modelData.w || 1) - 1)
                 tall: kbWin.keyH
-                labelSize: block.modelData.side === "middle" ? 15 : 18
+                labelSize: Math.round((block.modelData.side === "middle" ? 15 : 18) * Math.min(1.35, root.kbScale))
                 label: modelData.letter && (root.kbShift || root.kbCaps) ? modelData.l.toUpperCase() : modelData.l
                 lit: (modelData.a === "shift" && (root.kbShift || root.kbCaps))
                   || (modelData.a === "ctrl" && root.kbCtrl)
@@ -4828,6 +4844,8 @@ Item {
                 { v: "hide", l: "Tucked away" }, { v: "show", l: "Always there" }] },
             { key: "keyboard", title: "Keyboard", options: [
                 { v: "split", l: "Split (thumbs)" }, { v: "full", l: "Full width" }] },
+            { key: "kbsize", title: "Split key size", narrow: true, options: [
+                { v: "normal", l: "Normal" }, { v: "large", l: "Large" }, { v: "xl", l: "XL" }, { v: "xxl", l: "XXL" }] },
             { key: "keys", title: "Key strip", options: [
                 { v: "auto", l: "For the app" }, { v: "always", l: "Always" }, { v: "off", l: "Off" }] },
             { key: "rails", title: "Rails", options: [{ v: "both", l: "Both sides" }, { v: "right", l: "Right only" }] },
@@ -4841,6 +4859,7 @@ Item {
               : modelData.key === "topbar" ? (root.topbarPref.trim() === "show" ? "show" : "hide")
               : modelData.key === "size" ? (root.compact ? "compact" : "roomy")
               : modelData.key === "keyboard" ? (root.keyboardPref.trim() === "full" ? "full" : "split")
+              : modelData.key === "kbsize" ? (["large", "xl", "xxl"].indexOf(root.kbSizePref.trim()) >= 0 ? root.kbSizePref.trim() : "normal")
               : modelData.key === "buttons" ? (root.buttonShapes[root.buttonsPref.trim()] !== undefined ? root.buttonsPref.trim() : "auto")
               : modelData.key === "edge"
               ? (root.edgeNames.indexOf(root.edgePref.trim()) >= 0 ? root.edgePref.trim() : "auto")
@@ -4868,8 +4887,9 @@ Item {
                   enabled: !parent.off
                   onClicked: {
                     if (sw2.modelData.key === "size") root.setSize(parent.modelData.v)
-                    if (sw2.modelData.key === "topbar") root.setTopbar(parent.modelData.v)
+                    else if (sw2.modelData.key === "topbar") root.setTopbar(parent.modelData.v)
                     else if (sw2.modelData.key === "keyboard") root.setKeyboard(parent.modelData.v)
+                    else if (sw2.modelData.key === "kbsize") root.setKbSize(parent.modelData.v)
                     else if (sw2.modelData.key === "keys") root.setKeys(parent.modelData.v)
                     else if (sw2.modelData.key === "buttons") root.setButtons(parent.modelData.v)
                     else if (sw2.modelData.key === "hide") root.setHide(parent.modelData.v)
