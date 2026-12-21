@@ -99,6 +99,7 @@ chmod 755 "$STAGE"/usr/bin/*
 INSTALL_SCRIPT="$STAGE/../tw220-support.install"
 cat > "$INSTALL_SCRIPT" <<'EOF'
 post_install() {
+  rm -f /usr/local/lib/systemd/system/hexagonrpcd-*.service
   if [ -x /usr/bin/tw220-apply-monitor-scales ]; then
     /usr/bin/tw220-apply-monitor-scales || true
   fi
@@ -109,6 +110,7 @@ post_install() {
 }
 
 post_upgrade() {
+  rm -f /usr/local/lib/systemd/system/hexagonrpcd-*.service
   if [ -x /usr/bin/tw220-apply-monitor-scales ]; then
     /usr/bin/tw220-apply-monitor-scales || true
   fi

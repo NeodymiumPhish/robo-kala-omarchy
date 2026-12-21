@@ -296,7 +296,9 @@ rm -rf "$ROOTFS/usr/local/lib/omaface" "$ROOTFS/usr/local/share/omaface" "$ROOTF
 	"$ROOTFS/etc/pacman.d/hooks/95-tw220-uki.hook" \
 	"$ROOTFS/usr/local/bin/wvkbd-mobintl" "$ROOTFS/usr/local/bin/hexagonrpcd" \
 	"$ROOTFS/usr/local/libexec/iio-sensor-proxy"
-rm -f "$ROOTFS"/usr/local/bin/tw220-* "$ROOTFS"/usr/local/lib/libhexagonrpc* "$ROOTFS"/usr/local/lib/libssc*
+rm -f "$ROOTFS"/usr/local/bin/tw220-* "$ROOTFS"/usr/local/lib/libhexagonrpc* "$ROOTFS"/usr/local/lib/libssc* \
+	"$ROOTFS"/usr/local/lib/systemd/system/hexagonrpcd-*.service
+rm -rf "$ROOTFS/usr/local/libexec/hexagonrpc"
 [ -n "$KVER" ] && rm -rf "$ROOTFS/usr/lib/modules/$KVER"
 
 mkdir -p "$ROOTFS/var/cache/tw220-local-pkgs"

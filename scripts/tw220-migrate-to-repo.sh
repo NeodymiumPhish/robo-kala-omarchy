@@ -156,7 +156,9 @@ rm -f /usr/local/bin/wvkbd-mobintl \
 	/etc/systemd/user/tw220-back-camera-relay.service \
 	/etc/systemd/user/tw220-back-camera-guard.service
 rm -f /usr/local/lib/libhexagonrpc* /usr/local/lib/libssc* \
-	/usr/local/lib/pkgconfig/hexagonrpc* /usr/local/lib/pkgconfig/libssc*
+	/usr/local/lib/pkgconfig/hexagonrpc* /usr/local/lib/pkgconfig/libssc* \
+	/usr/local/lib/systemd/system/hexagonrpcd-*.service
+rm -rf /usr/local/libexec/hexagonrpc
 ldconfig
 
 # 6. Install the full [tw220] package suite
