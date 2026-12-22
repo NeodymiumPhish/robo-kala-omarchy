@@ -8,7 +8,7 @@ KERNEL_SERIES=7.4
 # Arch pkgver MUST NOT contain '+' or '-' (GitHub Releases mangles '+' into '.').
 # Convert e.g. v7.4-rc7 -> 7.4rc7, v7.4 -> 7.4.0, v7.4.1 -> 7.4.1.
 KERNEL_PKGVER=7.4.0
-KERNEL_PKGREL=1
+KERNEL_PKGREL=2
 
 # Out-of-tree v4l2loopback module built alongside linux-tw220
 V4L2LOOPBACK_TAG=v0.15.4

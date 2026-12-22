@@ -3,7 +3,7 @@
 
 pkgname=linux-tw220
 pkgver=7.4.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Linux kernel + DTB + v4l2loopback for Robo & Kala / Ntmer TW220 (SC8280XP)'
 arch=('aarch64')
 url='https://github.com/NeodymiumPhish/robo-kala-omarchy'

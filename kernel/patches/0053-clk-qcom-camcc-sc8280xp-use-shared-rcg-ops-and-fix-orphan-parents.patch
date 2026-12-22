@@ -18,10 +18,18 @@ Also resolve camcc_parent_data_9 (DT_SLEEP_CLK) and camcc_parent_data_10_ao
 
 (DT_BI_TCXO_AO) by index (sc8280xp.dtsi omits clock-names on camcc), and
 
-mark camcc_sleep_clk critical so clk_disable_unused does not gate it.
+keep camcc_sleep_clk enabled via camcc_sc8280xp_critical_cbcrs +
+
+CLK_IGNORE_UNUSED (matching camcc-x1e80100.c) instead of CLK_IS_CRITICAL.
+
+Using CLK_IS_CRITICAL held a permanent clk_prepare_enable() / pm_runtime
+
+reference on ad00000.clock-controller (mmcx low_svs=64), which blocked
+
+MMCX/CXSD/AOSD power collapse across s2idle (~1.45 W overnight drain).
 ---
- drivers/clk/qcom/camcc-sc8280xp.c | 46 +++++++++++++++----------------
- 1 file changed, 23 insertions(+), 23 deletions(-)
+ drivers/clk/qcom/camcc-sc8280xp.c | 47 ++++++++++++++++---------------
+ 1 file changed, 24 insertions(+), 23 deletions(-)
 
 diff --git a/drivers/clk/qcom/camcc-sc8280xp.c b/drivers/clk/qcom/camcc-sc8280xp.c
 index b0f1d40d1..5ed11bbc3 100644
@@ -230,10 +238,18 @@ index b0f1d40d1..5ed11bbc3 100644
  			},
  			.num_parents = 1,
 -			.flags = CLK_SET_RATE_PARENT,
-+			.flags = CLK_IS_CRITICAL | CLK_SET_RATE_PARENT,
++			.flags = CLK_IGNORE_UNUSED | CLK_SET_RATE_PARENT,
  			.ops = &clk_branch2_ops,
  		},
  	},
+@@ -2968,6 +2968,7 @@ static const struct regmap_config camcc_sc8280xp_regmap_config = {
+ 
+ static const u32 camcc_sc8280xp_critical_cbcrs[] = {
+ 	0xc1e4, /* CAMCC_GDSC_CLK */
++	0xc200, /* CAMCC_SLEEP_CLK */
+ };
+ 
+ static const struct qcom_cc_driver_data camcc_sc8280xp_driver_data = {
 -- 
 2.47.3
 

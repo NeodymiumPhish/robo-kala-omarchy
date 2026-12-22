@@ -12,6 +12,13 @@ Customized overlay files for [`omarchy-tablet`](https://github.com/cryptob1/omar
    - `bin/tablet-trackpad`: CLI controller (`show|hide|toggle|status`).
    - `shell/plugins/tablet.rail/Main.qml`: rail toggle button (`󰍽`, or long-press the keyboard button in portrait), floating draggable pad (`omarchy-tablet-trackpad` overlay) with speed (`1.0×`/`1.5×`/`2.2×`) & size (`S`/`L`) toggles, 1-finger relative move/tap/double-tap-drag, 2-finger natural scroll & right-click tap, and Left / Drag-Lock / Mid / Right buttons. Automatically pauses the terminal touch shield while open and hides when the hardware keyboard is attached.
    - `bin/tablet-gestures` & `hypr/omarchy-tablet.lua`: ignore gestures on `omarchy-tablet-trackpad` and `omarchy-tablet-band`, and configure overlay stacking + glassy blur.
+4. **Seamless screensaver → lock-on-wake → suspend (`shell/plugins/tablet.screenoff/Main.qml`)**
+   - Paired with `idle.screensaver = 300` (5 min) and `idle.lock = 630` (10.5 min fallback) in `~/.config/omarchy/shell.json`:
+     - **5 min (`300s`)**: Omarchy starts the native `omarchy-screensaver`.
+     - **7.5 min (`450s`)**: `lockArmMonitor` arms lock-on-dismiss **without interrupting the screensaver**; any touch/key between 7.5 min and 10 min immediately triggers `omarchy-system-lock`.
+     - **10 min (`600s`)**: On battery (`Discharging`), suspends directly via `systemctl suspend` (`omarchy-sleep-lock` locks before `s2idle`); on AC power, blanks the OLED (`dpms off`) and locks silently with a 2 s post-blank grace window (`blankGraceMs`) + `wakeMonitor` so the compositor bounce doesn't re-light the lock screen (and re-checks every 5 min so unplugging later still suspends).
+     - **20 s locked-screen timeout (`lockedTimeoutSeconds`)**: Manual locks or accidental lock-screen wakes blank promptly (and suspend 5 min later on battery).
+   - Respects Wayland inhibitors, D-Bus `org.freedesktop.ScreenSaver` inhibitors, `stay-awake`, `suspend-off`, and `omarchy-sleep-disabled`.
 
 ## Re-apply on the tablet
 
@@ -27,7 +34,7 @@ omarchy-shell -q shell reloadPlugins
 
 ```bash
 cd ~/.local/src/omarchy-tablet
-git checkout -- bin/tablet-gestures hypr/omarchy-tablet.lua shell/plugins/tablet.rail/Main.qml
+git checkout -- bin/tablet-gestures hypr/omarchy-tablet.lua shell/plugins/tablet.rail/Main.qml shell/plugins/tablet.screenoff/Main.qml
 rm -f bin/tablet-trackpad bin/tablet-trackpad-uinput ~/.local/bin/tablet-trackpad ~/.local/bin/tablet-trackpad-uinput
 ./install.sh --no-deps
 hyprctl reload
