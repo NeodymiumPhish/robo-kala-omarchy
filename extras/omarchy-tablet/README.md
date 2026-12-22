@@ -19,15 +19,20 @@ Customized overlay files for [`omarchy-tablet`](https://github.com/cryptob1/omar
      - **10 min (`600s`)**: On battery (`Discharging`), suspends directly via `systemctl suspend` (`omarchy-sleep-lock` locks before `s2idle`); on AC power, blanks the OLED (`dpms off`) and locks silently with a 2 s post-blank grace window (`blankGraceMs`) + `wakeMonitor` so the compositor bounce doesn't re-light the lock screen (and re-checks every 5 min so unplugging later still suspends). Waking from DPMS blank or suspend calls `omarchy-shell lock wake` to start face unlock automatically.
      - **20 s locked-screen timeout (`lockedTimeoutSeconds`)**: Manual locks or accidental lock-screen wakes blank promptly (and suspend 5 min later on battery).
    - Respects Wayland inhibitors, D-Bus `org.freedesktop.ScreenSaver` inhibitors, `stay-awake`, `suspend-off`, and `omarchy-sleep-disabled`.
+5. **Auto-reapply `omaface` wake auto-scan after updates (`hooks/post-update.d/z-omaface-autoscan`)**
+   - Installed to `~/.config/omarchy/hooks/post-update.d/z-omaface-autoscan` so it runs right after `post-update.d/omaface` whenever `omarchy update` triggers an `omaface sync` rebuild.
+   - Idempotently re-applies `faceAutoScanOnSecure`, `lock.wake()` auto-scan, `lock.scanFace()`, and `lockIdleMonitor` wake to `~/.config/omarchy/plugins/io.github.l0adn9.omaface/Service.qml`, restarts `omarchy-shell`, and verifies `omarchy-shell lock scanFace` (rolling back to `Service.qml.bak.pre-autoscan` on any mismatch or IPC failure).
 
 ## Re-apply on the tablet
 
 ```bash
 cp -r extras/omarchy-tablet/* ~/.local/src/omarchy-tablet/
+install -m 0755 extras/omarchy-tablet/hooks/post-update.d/z-omaface-autoscan ~/.config/omarchy/hooks/post-update.d/z-omaface-autoscan
 cd ~/.local/src/omarchy-tablet && ./install.sh --no-deps
 hyprctl reload
 systemctl --user restart tablet-gestures.service
 omarchy-shell -q shell reloadPlugins
+bash ~/.config/omarchy/hooks/post-update.d/z-omaface-autoscan
 ```
 
 ## Undo on the tablet
@@ -35,7 +40,7 @@ omarchy-shell -q shell reloadPlugins
 ```bash
 cd ~/.local/src/omarchy-tablet
 git checkout -- bin/tablet-gestures hypr/omarchy-tablet.lua shell/plugins/tablet.rail/Main.qml shell/plugins/tablet.screenoff/Main.qml
-rm -f bin/tablet-trackpad bin/tablet-trackpad-uinput ~/.local/bin/tablet-trackpad ~/.local/bin/tablet-trackpad-uinput
+rm -f bin/tablet-trackpad bin/tablet-trackpad-uinput ~/.local/bin/tablet-trackpad ~/.local/bin/tablet-trackpad-uinput ~/.config/omarchy/hooks/post-update.d/z-omaface-autoscan
 ./install.sh --no-deps
 hyprctl reload
 systemctl --user restart tablet-gestures.service
