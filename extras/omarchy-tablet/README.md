@@ -15,8 +15,8 @@ Customized overlay files for [`omarchy-tablet`](https://github.com/cryptob1/omar
 4. **Seamless screensaver → lock-on-wake → suspend (`shell/plugins/tablet.screenoff/Main.qml`)**
    - Paired with `idle.screensaver = 300` (5 min) and `idle.lock = 630` (10.5 min fallback) in `~/.config/omarchy/shell.json`:
      - **5 min (`300s`)**: Omarchy starts the native `omarchy-screensaver`.
-     - **7.5 min (`450s`)**: `lockArmMonitor` arms lock-on-dismiss **without interrupting the screensaver**; any touch/key between 7.5 min and 10 min immediately triggers `omarchy-system-lock`.
-     - **10 min (`600s`)**: On battery (`Discharging`), suspends directly via `systemctl suspend` (`omarchy-sleep-lock` locks before `s2idle`); on AC power, blanks the OLED (`dpms off`) and locks silently with a 2 s post-blank grace window (`blankGraceMs`) + `wakeMonitor` so the compositor bounce doesn't re-light the lock screen (and re-checks every 5 min so unplugging later still suspends).
+     - **7.5 min (`450s`)**: `lockArmMonitor` arms lock-on-dismiss **without interrupting the screensaver**; any touch/key between 7.5 min and 10 min immediately triggers `omarchy-system-lock` and `omarchy-shell lock scanFace` so face unlock runs automatically.
+     - **10 min (`600s`)**: On battery (`Discharging`), suspends directly via `systemctl suspend` (`omarchy-sleep-lock` locks before `s2idle`); on AC power, blanks the OLED (`dpms off`) and locks silently with a 2 s post-blank grace window (`blankGraceMs`) + `wakeMonitor` so the compositor bounce doesn't re-light the lock screen (and re-checks every 5 min so unplugging later still suspends). Waking from DPMS blank or suspend calls `omarchy-shell lock wake` to start face unlock automatically.
      - **20 s locked-screen timeout (`lockedTimeoutSeconds`)**: Manual locks or accidental lock-screen wakes blank promptly (and suspend 5 min later on battery).
    - Respects Wayland inhibitors, D-Bus `org.freedesktop.ScreenSaver` inhibitors, `stay-awake`, `suspend-off`, and `omarchy-sleep-disabled`.
 

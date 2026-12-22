@@ -67,8 +67,19 @@ Item {
     Quickshell.execDetached(["hyprctl", "dispatch", 'hl.dsp.dpms({ action = "' + action + '" })'])
   }
 
-  function lockNow() {
-    Quickshell.execDetached(["omarchy-system-lock"])
+  function lockNow(autoScanFace) {
+    if (autoScanFace) {
+      Quickshell.execDetached([
+        "bash", "-c",
+        "omarchy-system-lock >/dev/null 2>&1; omarchy-shell lock scanFace >/dev/null 2>&1"
+      ])
+    } else {
+      Quickshell.execDetached(["omarchy-system-lock"])
+    }
+  }
+
+  function wakeLockFace() {
+    Quickshell.execDetached(["omarchy-shell", "lock", "wake"])
   }
 
   function blank(alsoLock) {
@@ -84,7 +95,7 @@ Item {
       suspendTimer.restart()
     }
     dpms("off")
-    if (alsoLock) lockNow()
+    if (alsoLock) lockNow(false)
   }
 
   function unblank() {
@@ -96,6 +107,7 @@ Item {
     if (root.blanked) {
       root.blanked = false
       dpms("on")
+      wakeLockFace()
     }
   }
 
@@ -332,9 +344,14 @@ Item {
         root.blank(true)
         return
       }
-      // Returned from suspend: ensure display is awake onto the lock screen.
-      if (root.blanked) root.unblank()
-      else root.dpms("on")
+      // Returned from suspend: ensure display is awake onto the lock screen
+      // and kick off face unlock right away.
+      if (root.blanked) {
+        root.unblank()
+      } else {
+        root.dpms("on")
+        root.wakeLockFace()
+      }
     }
   }
 
@@ -388,7 +405,7 @@ Item {
         }
         if (root.lockArmed) {
           root.lockArmed = false
-          root.lockNow()
+          root.lockNow(true)
         }
       }
     }
