@@ -1,0 +1,555 @@
+#!/usr/bin/env bash
+# Configure TW220 battery-suspend auto-poweroff ("fake hibernate") delay.
+# Fast pure-bash read path for Omarchy Menu `checked:` guards.
+set -euo pipefail
+
+USER_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/tw220/auto-poweroff"
+SYS_CONF="/etc/tw220/sleep.conf"
+MENU_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/extensions/omarchy-menu.jsonc"
+PENDING_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/tw220/pending-session-restore.json"
+LOG_FILE="/var/log/tw220-auto-poweroff.log"
+
+EFF_VAL=""
+EFF_SRC=""
+
+trim_ws() {
+  local s="$1"
+  s="${s//$'\r'/}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  REPLY="$s"
+}
+
+read_effective() {
+  local raw line k v enabled="1" hours="24"
+  EFF_VAL=""
+  EFF_SRC="$SYS_CONF"
+
+  if [ -r "$USER_FILE" ]; then
+    if IFS= read -r raw < "$USER_FILE" || [ -n "${raw:-}" ]; then
+      trim_ws "${raw:-}"
+      if [ -n "$REPLY" ]; then
+        EFF_VAL="$REPLY"
+        EFF_SRC="$USER_FILE"
+        return 0
+      fi
+    fi
+  fi
+
+  if [ -r "$SYS_CONF" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      trim_ws "$line"
+      line="$REPLY"
+      case "$line" in
+        ""|\#*) continue ;;
+        *=*)
+          k="${line%%=*}"
+          v="${line#*=}"
+          trim_ws "$k"
+          k="$REPLY"
+          trim_ws "$v"
+          v="$REPLY"
+          if [[ ${#v} -ge 2 ]]; then
+            if [[ "$v" == \"*\" || "$v" == \'*\' ]]; then
+              v="${v:1:${#v}-2}"
+            fi
+          fi
+          case "$k" in
+            AUTO_POWEROFF_ENABLED) enabled="$v" ;;
+            AUTO_POWEROFF_HOURS) hours="$v" ;;
+          esac
+          ;;
+      esac
+    done < "$SYS_CONF"
+  fi
+
+  if [ "$enabled" = "0" ]; then
+    EFF_VAL="off"
+    return 0
+  fi
+
+  [ -n "$hours" ] || hours="24"
+  if [[ "$hours" == *.* ]]; then
+    while [[ "$hours" == *0 ]]; do hours="${hours%0}"; done
+    hours="${hours%.}"
+  fi
+  EFF_VAL="${hours}h"
+}
+
+notify_msg() {
+  local body="$1"
+  if command -v omarchy-notification-send >/dev/null 2>&1; then
+    omarchy-notification-send -g "󰒲" "Auto Poweroff" "$body" >/dev/null 2>&1 || true
+  fi
+}
+
+normalize_value() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+
+raw = sys.argv[1].strip()
+low = raw.lower()
+if low in ("off", "0", "disable", "disabled", "none"):
+    print("off\tDisabled — tablet will stay suspended")
+    sys.exit(0)
+
+m = re.match(r"^(\d+(?:\.\d+)?)\s*([mhd]?)$", low)
+if not m:
+    print(f"Invalid delay '{raw}'. Use e.g. 30m, 2h, 1.5h, 2d, or off.", file=sys.stderr)
+    sys.exit(1)
+
+val = float(m.group(1))
+unit = m.group(2) or "h"
+mult = {"m": 60, "h": 3600, "d": 86400}[unit]
+secs = int(round(val * mult))
+
+if secs < 300 or secs > 2592000:
+    print(f"Delay '{raw}' is out of range. Choose between 5m and 30d, or off.", file=sys.stderr)
+    sys.exit(1)
+
+if secs % 3600 == 0:
+    token = f"{secs // 3600}h"
+elif unit == "m":
+    token = f"{int(round(secs / 60))}m"
+elif secs > 3600 and secs % 1800 == 0:
+    token = f"{secs / 3600:g}h"
+else:
+    token = f"{int(round(secs / 60))}m"
+
+if token.endswith("h"):
+    num = token[:-1]
+    human = "1 hour" if num == "1" else f"{num} hours"
+else:
+    num = token[:-1]
+    human = "1 minute" if num == "1" else f"{num} minutes"
+
+print(f"{token}\t{human}")
+PY
+}
+
+set_value() {
+  local raw="$1" do_notify="${2:-0}"
+  local norm token human dir tmp
+  norm=$(normalize_value "$raw") || return 1
+  token="${norm%%$'\t'*}"
+  human="${norm#*$'\t'}"
+
+  dir="${USER_FILE%/*}"
+  mkdir -p "$dir"
+  tmp=$(mktemp "$dir/.auto-poweroff.XXXXXX")
+  printf '%s\n' "$token" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$USER_FILE"
+
+  if [ "$do_notify" = "1" ]; then
+    if [ "$token" = "off" ]; then
+      notify_msg "Disabled — tablet will stay suspended"
+    else
+      notify_msg "Set to ${human} after suspend (apps restore on next boot)"
+    fi
+  fi
+  printf '%s\n' "$token"
+}
+
+cmd_custom() {
+  local cur ans out
+  read_effective
+  cur="$EFF_VAL"
+  printf 'Current auto-poweroff delay: %s\n' "$cur"
+  printf 'Allowed range: 5m to 30d, or off\n'
+  printf 'Examples: 30m, 3h, 1.5h, 36h, off\n\n'
+
+  while true; do
+    if command -v gum >/dev/null 2>&1; then
+      ans=$(gum input --placeholder "e.g. 30m, 3h, 1.5h, 36h, off" --value "$cur" --prompt "Delay: ") || exit 130
+    else
+      read -r -p "Delay [$cur]: " ans || exit 130
+    fi
+    trim_ws "$ans"
+    ans="$REPLY"
+    [ -n "$ans" ] || exit 130
+    if out=$(set_value "$ans" 1); then
+      printf 'Auto poweroff set to %s.\n' "$out"
+      exit 0
+    fi
+  done
+}
+
+cmd_status() {
+  local pending="none"
+  read_effective
+  [ -f "$PENDING_FILE" ] && pending="$PENDING_FILE"
+  printf 'delay: %s\n' "$EFF_VAL"
+  printf 'source: %s\n' "$EFF_SRC"
+  printf 'pending_restore: %s\n' "$pending"
+  if [ -r "$LOG_FILE" ]; then
+    printf 'recent_log:\n'
+    tail -n 3 "$LOG_FILE" | sed 's/^/  /'
+  fi
+}
+
+cmd_install_menu() {
+  python3 - "$MENU_FILE" <<'PY'
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+menu_path = Path(sys.argv[1])
+START_MARKER = "  // >>> tw220-auto-poweroff"
+END_MARKER = "  // <<< tw220-auto-poweroff"
+
+ENTRIES = [
+    ("setup.auto-poweroff", {
+        "icon": "󰤁",
+        "label": "Auto Poweroff",
+        "title": "Auto Poweroff After Suspend",
+        "aliases": ["auto-poweroff", "hibernate", "fake-hibernate", "sleep-poweroff"],
+        "description": "Power off after battery suspend and restore apps on next boot",
+    }),
+    ("setup.auto-poweroff.off", {
+        "icon": "󰒲",
+        "label": "Off",
+        "description": "Stay suspended indefinitely",
+        "checked": '[[ "$(tw220-auto-poweroff)" == "off" ]]',
+        "action": "tw220-auto-poweroff set off --notify",
+    }),
+    ("setup.auto-poweroff.1h", {
+        "icon": "󰥔",
+        "label": "1 Hour",
+        "checked": '[[ "$(tw220-auto-poweroff)" == "1h" ]]',
+        "action": "tw220-auto-poweroff set 1h --notify",
+    }),
+    ("setup.auto-poweroff.2h", {
+        "icon": "󰥔",
+        "label": "2 Hours",
+        "checked": '[[ "$(tw220-auto-poweroff)" == "2h" ]]',
+        "action": "tw220-auto-poweroff set 2h --notify",
+    }),
+    ("setup.auto-poweroff.4h", {
+        "icon": "󰥔",
+        "label": "4 Hours",
+        "checked": '[[ "$(tw220-auto-poweroff)" == "4h" ]]',
+        "action": "tw220-auto-poweroff set 4h --notify",
+    }),
+    ("setup.auto-poweroff.6h", {
+        "icon": "󰥔",
+        "label": "6 Hours",
+        "checked": '[[ "$(tw220-auto-poweroff)" == "6h" ]]',
+        "action": "tw220-auto-poweroff set 6h --notify",
+    }),
+    ("setup.auto-poweroff.12h", {
+        "icon": "󰥔",
+        "label": "12 Hours",
+        "checked": '[[ "$(tw220-auto-poweroff)" == "12h" ]]',
+        "action": "tw220-auto-poweroff set 12h --notify",
+    }),
+    ("setup.auto-poweroff.24h", {
+        "icon": "󰥔",
+        "label": "24 Hours (Default)",
+        "checked": '[[ "$(tw220-auto-poweroff)" == "24h" ]]',
+        "action": "tw220-auto-poweroff set 24h --notify",
+    }),
+    ("setup.auto-poweroff.48h", {
+        "icon": "󰥔",
+        "label": "48 Hours",
+        "checked": '[[ "$(tw220-auto-poweroff)" == "48h" ]]',
+        "action": "tw220-auto-poweroff set 48h --notify",
+    }),
+    ("setup.auto-poweroff.custom", {
+        "icon": "",
+        "label": "Custom...",
+        "description": "Enter any duration (e.g. 30m, 3h, 36h)",
+        "checked": "tw220-auto-poweroff is-custom",
+        "action": "omarchy-launch-floating-terminal-with-presentation 'tw220-auto-poweroff custom'",
+    }),
+]
+
+
+def strip_jsonc(text: str) -> str:
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def code_mask(text: str):
+    """Return list of bools: True if index i is real JSON token char (not comment/string-interior)."""
+    n = len(text)
+    is_code = [False] * n
+    i = 0
+    in_str = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+                is_code[i] = True
+            i += 1
+        elif ch == '"':
+            in_str = True
+            is_code[i] = True
+            i += 1
+        elif ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        else:
+            if not ch.isspace():
+                is_code[i] = True
+            i += 1
+    return is_code
+
+
+def remove_existing_block(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    out = []
+    skipping = False
+    for line in lines:
+        s = line.strip()
+        if s == START_MARKER.strip():
+            skipping = True
+            continue
+        if skipping:
+            if s == END_MARKER.strip():
+                skipping = False
+            continue
+        out.append(line)
+    # Collapse excess blank lines immediately before closing brace.
+    cleaned = "".join(out)
+    return cleaned
+
+
+block_lines = [START_MARKER]
+for idx, (key, val) in enumerate(ENTRIES):
+    comma = "," if idx < len(ENTRIES) - 1 else ""
+    block_lines.append(f'  {json.dumps(key)}: {json.dumps(val, ensure_ascii=False, separators=(",", ":"))}{comma}')
+block_lines.append(END_MARKER)
+block = "\n".join(block_lines)
+
+orig_mode = 0o644
+if menu_path.exists():
+    orig_mode = stat.S_IMODE(menu_path.stat().st_mode)
+    raw = menu_path.read_text(encoding="utf-8")
+else:
+    raw = "{\n}\n"
+
+# Validate existing file before modifying
+json.loads(strip_jsonc(raw))
+
+text = remove_existing_block(raw)
+mask = code_mask(text)
+
+close_idx = None
+for i in range(len(text) - 1, -1, -1):
+    if mask[i] and text[i] == "}":
+        close_idx = i
+        break
+if close_idx is None:
+    print(f"Could not find closing '}}' in {menu_path}", file=sys.stderr)
+    sys.exit(1)
+
+prev_idx = None
+for i in range(close_idx - 1, -1, -1):
+    if mask[i]:
+        prev_idx = i
+        break
+
+if prev_idx is None:
+    print(f"Could not find opening '{{' in {menu_path}", file=sys.stderr)
+    sys.exit(1)
+
+prefix = text[:close_idx]
+suffix = text[close_idx:]
+
+if text[prev_idx] not in ("{", ","):
+    prefix = prefix[: prev_idx + 1] + "," + prefix[prev_idx + 1 :]
+
+prefix = prefix.rstrip(" \t\r\n")
+if text[prev_idx] == "{":
+    new_text = f"{prefix}\n{block}\n{suffix}"
+else:
+    new_text = f"{prefix}\n\n{block}\n{suffix}"
+
+# Normalize trailing newline
+if not new_text.endswith("\n"):
+    new_text += "\n"
+
+# Validate resulting JSONC strictly
+parsed = json.loads(strip_jsonc(new_text))
+if not isinstance(parsed, dict):
+    print(f"Resulting JSON in {menu_path} is not an object", file=sys.stderr)
+    sys.exit(1)
+
+menu_path.parent.mkdir(parents=True, exist_ok=True)
+tmp = menu_path.parent / f".{menu_path.name}.tmp.{os.getpid()}"
+tmp.write_text(new_text, encoding="utf-8")
+os.chmod(tmp, orig_mode)
+os.replace(tmp, menu_path)
+PY
+
+  if command -v omarchy-menu >/dev/null 2>&1; then
+    local omarchy_path="${OMARCHY_PATH:-/usr/share/omarchy}"
+    local xdg_rt="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    if [ -n "${OMARCHY_PATH:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+      omarchy-menu refresh >/dev/null 2>&1 || true
+    elif pgrep -u "$(id -u)" -x quickshell >/dev/null 2>&1 && [ -d "$omarchy_path" ] && [ -d "$xdg_rt" ]; then
+      OMARCHY_PATH="$omarchy_path" XDG_RUNTIME_DIR="$xdg_rt" omarchy-menu refresh >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage: tw220-auto-poweroff [command]
+
+Commands:
+  get                  Print the effective delay (default)
+  set <delay> [--notify]
+                       Set delay (5m to 30d, e.g. 30m, 6h, 1.5h, 2d, or off)
+  <delay> [--notify]   Shorthand for `set <delay> [--notify]`
+  reset [--notify]     Remove user override and fall back to /etc/tw220/sleep.conf
+  custom               Interactive prompt (for Omarchy Menu floating terminal)
+  is-custom            Exit 0 if delay is not one of the menu presets, else 1
+  status               Show active delay, source file, restore state, and log tail
+  install-menu         Add or update Setup -> Auto Poweroff in omarchy-menu.jsonc
+EOF
+}
+
+cmd="${1:-get}"
+case "$cmd" in
+  ""|get)
+    read_effective
+    printf '%s\n' "$EFF_VAL"
+    ;;
+  is-custom)
+    read_effective
+    case "$EFF_VAL" in
+      off|1h|2h|4h|6h|12h|24h|48h) exit 1 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+  set)
+    shift
+    val=""
+    do_notify=0
+    for arg in "$@"; do
+      case "$arg" in
+        --notify) do_notify=1 ;;
+        -*)
+          printf 'Unknown option: %s\n' "$arg" >&2
+          exit 1
+          ;;
+        *)
+          if [ -n "$val" ]; then
+            printf 'Too many arguments to set\n' >&2
+            exit 1
+          fi
+          val="$arg"
+          ;;
+      esac
+    done
+    if [ -z "$val" ]; then
+      usage >&2
+      exit 1
+    fi
+    set_value "$val" "$do_notify"
+    ;;
+  reset)
+    shift
+    do_notify=0
+    for arg in "$@"; do
+      case "$arg" in
+        --notify) do_notify=1 ;;
+        *)
+          printf 'Unknown option: %s\n' "$arg" >&2
+          exit 1
+          ;;
+      esac
+    done
+    rm -f "$USER_FILE"
+    read_effective
+    if [ "$do_notify" = "1" ]; then
+      notify_msg "Reset to system default (${EFF_VAL})"
+    fi
+    printf '%s\n' "$EFF_VAL"
+    ;;
+  custom)
+    cmd_custom
+    ;;
+  status)
+    cmd_status
+    ;;
+  install-menu)
+    cmd_install_menu
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  -*)
+    printf 'Unknown option: %s\n' "$cmd" >&2
+    usage >&2
+    exit 1
+    ;;
+  *)
+    val="$cmd"
+    shift
+    do_notify=0
+    for arg in "$@"; do
+      case "$arg" in
+        --notify) do_notify=1 ;;
+        *)
+          printf 'Unknown option: %s\n' "$arg" >&2
+          exit 1
+          ;;
+      esac
+    done
+    set_value "$val" "$do_notify"
+    ;;
+esac

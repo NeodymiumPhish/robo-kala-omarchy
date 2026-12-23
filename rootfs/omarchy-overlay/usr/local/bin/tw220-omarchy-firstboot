@@ -31,6 +31,17 @@ if command -v omarchy-camera-tuning >/dev/null 2>&1 && pacman -Q gst-plugin-libc
 	systemctl --user enable --now tw220-back-camera-relay.service tw220-back-camera-guard.service || true
 fi
 
+echo "==> Enabling TW220 sleep agent, session restore, and Auto Poweroff menu"
+if [ -f /usr/lib/systemd/user/tw220-sleep-agent.service ] || [ -f "$HOME/.config/systemd/user/tw220-sleep-agent.service" ]; then
+	systemctl --user enable --now tw220-sleep-agent.service || true
+fi
+if [ -f /usr/lib/systemd/user/tw220-session-restore.service ] || [ -f "$HOME/.config/systemd/user/tw220-session-restore.service" ]; then
+	systemctl --user enable tw220-session-restore.service || true
+fi
+if command -v tw220-auto-poweroff >/dev/null 2>&1; then
+	tw220-auto-poweroff install-menu || true
+fi
+
 echo "==> Verifying TW220 ov9234 IR camera"
 IR_BIN=$(command -v tw220-ir-camera || echo /usr/local/bin/tw220-ir-camera)
 sudo "$IR_BIN" prepare
