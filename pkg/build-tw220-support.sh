@@ -95,6 +95,9 @@ EOF
 find "$STAGE" -type d -exec chmod 755 {} +
 find "$STAGE" -type f -exec chmod 644 {} +
 chmod 755 "$STAGE"/usr/bin/*
+if [ -d "$STAGE/usr/lib/systemd/system-sleep" ]; then
+	chmod 755 "$STAGE"/usr/lib/systemd/system-sleep/*
+fi
 
 INSTALL_SCRIPT="$STAGE/../tw220-support.install"
 cat > "$INSTALL_SCRIPT" <<'EOF'
@@ -156,6 +159,7 @@ python3 "$HERE/make-arch-pkg.py" \
 	--optdepend "wvkbd-mobintl: on-screen keyboard for omarchy-tablet" \
 	--optdepend "omaface-tw220: IR face unlock patched for TW220 ov9234" \
 	--backup etc/tw220/uki.conf \
+	--backup etc/tw220/sleep.conf \
 	--backup etc/omaface/config \
 	--backup etc/mkinitcpio.conf.d/90-tw220.conf \
 	--backup etc/wireplumber/wireplumber.conf.d/50-tw220-cameras.conf \

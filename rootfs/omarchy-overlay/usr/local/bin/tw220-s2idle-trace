@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Inspect TW220 Qualcomm s2idle sleep history or run a controlled full-stack s2idle trace.
+# Usage:
+#   tw220-s2idle-trace --history [N]
+#   sudo tw220-s2idle-trace [minutes]          (default: 75)
+#   sudo tw220-s2idle-trace --seconds <sec>
+set -euo pipefail
+
+TSV="/var/lib/omarchy/tw220-qcom-sleep.tsv"
+
+if [[ "${1:-}" == "--history" ]]; then
+  N="${2:-20}"
+  if [[ ! -r "$TSV" ]]; then
+    echo "No TW220 sleep history recorded yet ($TSV)."
+    exit 0
+  fi
+  python3 - "$TSV" "$N" <<'PY'
+import datetime, sys
+path, n = sys.argv[1], int(sys.argv[2])
+lines = open(path, encoding="utf-8").read().splitlines()
+if not lines:
+    raise SystemExit(0)
+hdr = lines[0].split("\t")
+rows = lines[1:][-n:]
+print(f"{'TIME':19} {'DUR':>7} {'BAT':>3} {'W':>5} {'AOSD%':>6} {'CNT':>4} {'EXIT@s':>7} {'DDR_L%':>6} {'D200%':>6} {'D451%':>6} {'ADSP%':>6} {'WAKE':>5} {'PCM':>10}")
+for r in rows:
+    d = dict(zip(hdr, r.split("\t")))
+    ts = datetime.datetime.fromtimestamp(int(d["timestamp"])).strftime("%Y-%m-%d %H:%M:%S")
+    dur = float(d["dur_s"])
+    dur_s = f"{dur/60:.1f}m" if dur >= 120 else f"{dur:.0f}s"
+    print(f"{ts:19} {dur_s:>7} {d.get('on_bat',''):>3} {d.get('drain_w',''):>5} {d.get('aosd_pct',''):>6} {d.get('aosd_cnt',''):>4} {d.get('aosd_last_exit_rel_s',''):>7} {d.get('ddr_lpm_pct',''):>6} {d.get('ddr_200_pct',''):>6} {d.get('ddr_451_pct',''):>6} {d.get('adsp_pct',''):>6} {d.get('wake_src',''):>5} {d.get('pcm_pre',''):>10}")
+PY
+  exit 0
+fi
+
+SECS=4500
+if [[ "${1:-}" == "--seconds" ]]; then
+  SECS="${2:?--seconds requires a number}"
+elif [[ -n "${1:-}" ]]; then
+  SECS=$(( $1 * 60 ))
+fi
+
+[ "$(id -u)" = 0 ] || { echo "tw220-s2idle-trace: must run as root for active tracing (or use --history)" >&2; exit 1; }
+
+OUT="/var/log/tw220-s2idle-trace-$(date +%Y%m%d-%H%M%S).log"
+BEFORE_IRQS=$(mktemp)
+AFTER_IRQS=$(mktemp)
+trap 'rm -f "$BEFORE_IRQS" "$AFTER_IRQS"' EXIT
+
+snap() {
+  echo "time=$(date -Is)"
+  echo "boottime=$(python3 -c 'import time; print(f"{time.clock_gettime(time.CLOCK_BOOTTIME):.3f}")')"
+  for f in aosd cxsd ddr ddr_stats adsp cdsp slpi; do
+    echo "--- $f ---"
+    cat "/sys/kernel/debug/qcom_stats/$f"
+  done
+  grep . /sys/class/power_supply/qcom-battmgr-bat/{energy_now,capacity,power_now,status}
+  echo "--- pcm1p ---"
+  cat /proc/asound/card0/pcm1p/sub0/status 2>&1 || true
+  echo "--- wakeup_sources ---"
+  awk 'NR==1 || $2>0 || $6>0 || $8>0' /sys/kernel/debug/wakeup_sources
+}
+
+{
+  echo "=== TRACE START (${SECS}s) ==="
+  echo "=== BEFORE ==="
+  snap
+  cp /proc/interrupts "$BEFORE_IRQS"
+} >"$OUT"
+
+# Pre-arm RTC alarm so /usr/lib/systemd/system-sleep/tw220-sleep preserves it.
+PRE_EPOCH=$(date +%s)
+TARGET=$(( PRE_EPOCH + SECS ))
+echo 0 > /sys/class/rtc/rtc0/wakealarm
+echo "$TARGET" > /sys/class/rtc/rtc0/wakealarm
+echo "armed_wakealarm=$TARGET" >>"$OUT"
+
+# Suspend through the full systemd stack (exercises tw220-sleep-agent + tw220-sleep + omarchy-sleep-stats).
+systemctl suspend
+# Wait up to 5s for tw220-sleep post hook to finish appending the new row.
+for _ in $(seq 1 25); do
+  if [ -r "$TSV" ]; then
+    last_ts=$(tail -n 1 "$TSV" | cut -f1)
+    if [[ "$last_ts" =~ ^[0-9]+$ ]] && (( last_ts >= PRE_EPOCH )); then
+      break
+    fi
+  fi
+  sleep 0.2
+done
+sleep 1
+
+{
+  echo "=== AFTER ==="
+  snap
+  cp /proc/interrupts "$AFTER_IRQS"
+  echo "=== IRQ DIFFS ==="
+  python3 - "$BEFORE_IRQS" "$AFTER_IRQS" <<'PY'
+import sys
+def parse(p):
+    d = {}
+    for line in open(p, encoding="utf-8"):
+        parts = line.split()
+        if not parts or not parts[0].endswith(":"):
+            continue
+        nums = []
+        i = 1
+        while i < len(parts) and parts[i].isdigit():
+            nums.append(int(parts[i]))
+            i += 1
+        if nums:
+            d[parts[0]] = (sum(nums), " ".join(parts[i:]))
+    return d
+b, a = parse(sys.argv[1]), parse(sys.argv[2])
+for diff, k, desc in sorted(((v[0] - b.get(k, (0, ""))[0], k, v[1]) for k, v in a.items() if v[0] != b.get(k, (0, ""))[0]), reverse=True):
+    print(f"+{diff:<10d} {k:<8s} {desc}")
+PY
+  echo "=== DMESG TAIL ==="
+  dmesg | tail -n 50
+  echo "=== LATEST TW220-QCOM-SLEEP.TSV ==="
+  tail -n 2 "$TSV" 2>&1 || true
+  echo "=== TRACE DONE ==="
+} >>"$OUT"
+
+echo "Trace written to $OUT"
+"$0" --history 3

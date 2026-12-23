@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+# Kernel-side TW220 sleep hook:
+# - Logs Qualcomm qcom_stats / DDR residency deltas per suspend to /var/lib/omarchy/tw220-qcom-sleep.tsv
+# - Backfills Omarchy's /run/omarchy/last-sleep & sleep-history.tsv s0ix_pct with AOSD%
+# - Arms an RTC wakealarm for auto-poweroff after continuous battery suspend and
+#   promotes the saved Hyprland snapshot to pending-session-restore.json on trigger.
+set -u
+
+ACTION="${1:-}"
+SLEEP_TYPE="${2:-suspend}"
+
+case "$SLEEP_TYPE" in
+  suspend|suspend-then-hibernate) ;;
+  *) exit 0 ;;
+esac
+
+CONF="/etc/tw220/sleep.conf"
+SUSPEND_AUDIO_ON_SLEEP=1
+AUTO_POWEROFF_ENABLED=1
+AUTO_POWEROFF_HOURS=24
+AUTO_POWEROFF_SECONDS=0
+AUTO_POWEROFF_DRY_RUN=0
+AUTO_POWEROFF_TEST_IGNORE_AC=0
+BACKFILL_OMARCHY_S0IX=1
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && source "$CONF"
+
+RUN_DIR="/run/tw220-sleep"
+PRE_JSON="$RUN_DIR/pre.json"
+TSV="/var/lib/omarchy/tw220-qcom-sleep.tsv"
+LOG="/var/log/tw220-auto-poweroff.log"
+WAKEALARM="/sys/class/rtc/rtc0/wakealarm"
+
+mkdir -p "$RUN_DIR"
+
+exec python3 - "$ACTION" "$SLEEP_TYPE" \
+  "$PRE_JSON" "$TSV" "$LOG" "$WAKEALARM" \
+  "$AUTO_POWEROFF_ENABLED" "$AUTO_POWEROFF_HOURS" "$AUTO_POWEROFF_SECONDS" \
+  "$AUTO_POWEROFF_DRY_RUN" "$AUTO_POWEROFF_TEST_IGNORE_AC" "$BACKFILL_OMARCHY_S0IX" <<'PY'
+import datetime
+import glob
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TICKS_PER_SEC = 19200000.0
+
+(
+    action,
+    sleep_type,
+    pre_json_s,
+    tsv_s,
+    log_s,
+    wakealarm_s,
+    apo_enabled_s,
+    apo_hours_s,
+    apo_secs_s,
+    apo_dry_s,
+    apo_test_ignore_ac_s,
+    backfill_s,
+) = sys.argv[1:13]
+
+pre_json = Path(pre_json_s)
+tsv_path = Path(tsv_s)
+log_path = Path(log_s)
+wakealarm_path = Path(wakealarm_s)
+apo_enabled = apo_enabled_s == "1"
+apo_dry = apo_dry_s == "1"
+# Test-only override: NEVER bypasses battery check unless AUTO_POWEROFF_DRY_RUN=1.
+apo_test_ignore_ac = apo_dry and (apo_test_ignore_ac_s == "1")
+backfill = backfill_s == "1"
+
+try:
+    apo_secs = int(apo_secs_s)
+except ValueError:
+    apo_secs = 0
+try:
+    apo_hours = float(apo_hours_s)
+except ValueError:
+    apo_hours = 24.0
+delay_s = apo_secs if apo_secs > 0 else int(round(apo_hours * 3600))
+
+
+def append_log(msg: str):
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(f"{ts} {msg}\n")
+
+
+def read_text(path: str, default=""):
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except Exception:
+        return default
+
+
+def read_int(path: str, default=0):
+    try:
+        return int(Path(path).read_text(encoding="utf-8").strip())
+    except Exception:
+        return default
+
+
+def is_on_battery():
+    status = read_text("/sys/class/power_supply/qcom-battmgr-bat/status")
+    if status != "Discharging":
+        return False
+    for name in ("qcom-battmgr-ac", "qcom-battmgr-usb", "qcom-battmgr-wls"):
+        if read_text(f"/sys/class/power_supply/{name}/online", "0") != "0":
+            return False
+    return True
+
+
+def read_boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def read_rtc_irq():
+    try:
+        for line in Path("/proc/interrupts").read_text(encoding="utf-8").splitlines():
+            if "pm8xxx_rtc_alarm" in line:
+                parts = line.split()
+                total = 0
+                for tok in parts[1:]:
+                    if tok.isdigit():
+                        total += int(tok)
+                    else:
+                        break
+                return total
+    except Exception:
+        pass
+    return 0
+
+
+def read_pcm_state():
+    states = []
+    for p in sorted(glob.glob("/proc/asound/card0/pcm*/sub*/status")):
+        txt = read_text(p)
+        if "RUNNING" in txt:
+            states.append(Path(p).parent.parent.name + ":RUNNING")
+    return ",".join(states) if states else "closed"
+
+
+def parse_qcom_file(name: str):
+    out = {"count": 0, "last_enter": 0, "last_exit": 0, "accum": 0}
+    txt = read_text(f"/sys/kernel/debug/qcom_stats/{name}")
+    for line in txt.splitlines():
+        if line.startswith("Count:"):
+            out["count"] = int(line.split(":", 1)[1].strip())
+        elif line.startswith("Last Entered At:"):
+            out["last_enter"] = int(line.split(":", 1)[1].strip())
+        elif line.startswith("Last Exited At:"):
+            out["last_exit"] = int(line.split(":", 1)[1].strip())
+        elif line.startswith("Accumulated Duration:"):
+            out["accum"] = int(line.split(":", 1)[1].strip())
+    return out
+
+
+def parse_ddr_stats():
+    out = {"lpm_0xd3": 0, "freq_200": 0, "freq_451": 0, "total_ticks": 0}
+    txt = read_text("/sys/kernel/debug/qcom_stats/ddr_stats")
+    for line in txt.splitlines():
+        m = re.search(r"Duration \(ticks\):(\d+)", line)
+        if not m:
+            continue
+        ticks = int(m.group(1))
+        out["total_ticks"] += ticks
+        if "0xd3" in line:
+            out["lpm_0xd3"] = ticks
+        elif "DDR Freq 200Mhz" in line:
+            out["freq_200"] = ticks
+        elif "DDR Freq 451Mhz" in line:
+            out["freq_451"] = ticks
+    return out
+
+
+def read_snapshot():
+    q = {n: parse_qcom_file(n) for n in ("aosd", "cxsd", "ddr", "adsp", "cdsp", "slpi")}
+    ddr_s = parse_ddr_stats()
+    return {
+        "epoch": int(time.time()),
+        "boottime": read_boottime(),
+        "energy_uwh": read_int("/sys/class/power_supply/qcom-battmgr-bat/energy_now"),
+        "full_uwh": read_int("/sys/class/power_supply/qcom-battmgr-bat/energy_full"),
+        "on_bat": 1 if is_on_battery() else 0,
+        "rtc_irq": read_rtc_irq(),
+        "pcm_state": read_pcm_state(),
+        "qcom": q,
+        "ddr_stats": ddr_s,
+    }
+
+
+def read_audio_agent_state():
+    out = {}
+    txt = read_text("/run/user/1000/tw220-sleep-audio.state")
+    for line in txt.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def set_wakealarm(target_epoch: int):
+    wakealarm_path.write_text("0\n", encoding="utf-8")
+    wakealarm_path.write_text(f"{target_epoch}\n", encoding="utf-8")
+
+
+def clear_wakealarm():
+    try:
+        wakealarm_path.write_text("0\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def get_primary_user():
+    try:
+        return pwd.getpwuid(1000)
+    except KeyError:
+        return pwd.getpwnam("nic")
+
+
+def promote_session_snapshot(dur_s: int):
+    pw = get_primary_user()
+    state_dir = Path(pw.pw_dir) / ".local" / "state" / "tw220"
+    src = state_dir / "last-suspend-session.json"
+    dst = state_dir / "pending-session-restore.json"
+    if not src.is_file():
+        append_log(f"WARN: snapshot missing at {src}")
+        return False
+    data = json.loads(src.read_text(encoding="utf-8"))
+    data["auto_poweroff_at"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    data["sleep_duration_s"] = dur_s
+    tmp = state_dir / f".pending-session-restore.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chown(tmp, pw.pw_uid, pw.pw_gid)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, dst)
+    os.sync()
+    return True
+
+
+def spawn_s0ix_backfill(post_epoch: int, aosd_pct_int: int):
+    script = f"""
+import os, time
+from pathlib import Path
+
+last_p = Path("/run/omarchy/last-sleep")
+hist_p = Path("/var/lib/omarchy/sleep-history.tsv")
+target_ts = {post_epoch}
+aosd = "{aosd_pct_int}"
+
+for _ in range(30):
+    if last_p.is_file():
+        lines = last_p.read_text(encoding="utf-8").splitlines()
+        kv = dict(line.split("\\t", 1) for line in lines if "\\t" in line)
+        try:
+            ts = int(kv.get("timestamp", "0"))
+        except ValueError:
+            ts = 0
+        if ts >= target_ts - 5:
+            if not kv.get("s0ix_pct", "").strip():
+                new_lines = []
+                replaced = False
+                for line in lines:
+                    if line.startswith("s0ix_pct\\t"):
+                        new_lines.append("s0ix_pct\\t" + aosd)
+                        replaced = True
+                    else:
+                        new_lines.append(line)
+                if not replaced:
+                    new_lines.append("s0ix_pct\\t" + aosd)
+                tmp = last_p.with_suffix(".tw220tmp")
+                tmp.write_text("\\n".join(new_lines) + "\\n", encoding="utf-8")
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, last_p)
+
+                if hist_p.is_file():
+                    hlines = hist_p.read_text(encoding="utf-8").splitlines()
+                    if hlines:
+                        cols = hlines[-1].split("\\t")
+                        if len(cols) >= 9 and cols[0] == str(ts) and not cols[8].strip():
+                            cols[8] = aosd
+                            hlines[-1] = "\\t".join(cols)
+                            htmp = hist_p.with_suffix(".tw220tmp")
+                            htmp.write_text("\\n".join(hlines) + "\\n", encoding="utf-8")
+                            os.chmod(htmp, 0o644)
+                            os.replace(htmp, hist_p)
+            break
+    time.sleep(0.1)
+"""
+    subprocess.run(
+        [
+            "systemd-run",
+            "--no-block",
+            "--collect",
+            "--unit=tw220-sleep-s0ix-backfill",
+            "/usr/bin/python3",
+            "-c",
+            script,
+        ],
+        capture_output=True,
+    )
+
+
+def spawn_poweroff_confirm():
+    pw = get_primary_user()
+    pending = str(Path(pw.pw_dir) / ".local" / "state" / "tw220" / "pending-session-restore.json")
+    script = f"""
+set -u
+sleep 5
+log() {{ printf '%s %s\\n' "$(date -Is)" "$1" >> {log_s!r}; }}
+
+bat_status=$(cat /sys/class/power_supply/qcom-battmgr-bat/status 2>/dev/null || true)
+ac_on=$(cat /sys/class/power_supply/qcom-battmgr-ac/online 2>/dev/null || echo 0)
+usb_on=$(cat /sys/class/power_supply/qcom-battmgr-usb/online 2>/dev/null || echo 0)
+wls_on=$(cat /sys/class/power_supply/qcom-battmgr-wls/online 2>/dev/null || echo 0)
+if [[ "$bat_status" != "Discharging" || "$ac_on" != "0" || "$usb_on" != "0" || "$wls_on" != "0" ]]; then
+  rm -f {pending!r}
+  log "CANCELLED poweroff: external power connected or not discharging ($bat_status ac=$ac_on usb=$usb_on wls=$wls_on)"
+  exit 0
+fi
+
+lid=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager LidClosed 2>/dev/null || true)
+locked=$(su - {pw.pw_name!r} -c 'XDG_RUNTIME_DIR=/run/user/{pw.pw_uid} omarchy-shell lock isLocked' 2>/dev/null || true)
+if [[ "$lid" == "b true" || "$locked" == "true" ]]; then
+  log "EXECUTING systemctl poweroff (lid=$lid locked=$locked)"
+  sync
+  systemctl poweroff
+else
+  rm -f {pending!r}
+  log "CANCELLED poweroff: session active (lid=$lid locked=$locked)"
+fi
+"""
+    subprocess.run(
+        [
+            "systemd-run",
+            "--no-block",
+            "--collect",
+            "--unit=tw220-auto-poweroff-exec",
+            "/usr/bin/bash",
+            "-c",
+            script,
+        ],
+        capture_output=True,
+    )
+
+
+if action == "pre":
+    snap = read_snapshot()
+    snap["poweroff_armed"] = 0
+    snap["poweroff_target"] = 0
+    if apo_enabled and (snap["on_bat"] == 1 or apo_test_ignore_ac) and delay_s > 0:
+        cur_raw = read_text(str(wakealarm_path))
+        cur_alarm = int(cur_raw) if cur_raw.isdigit() else 0
+        if cur_alarm == 0 or cur_alarm <= snap["epoch"]:
+            target = snap["epoch"] + delay_s
+            set_wakealarm(target)
+            snap["poweroff_armed"] = 1
+            snap["poweroff_target"] = target
+    tmp = pre_json.with_suffix(".tmp")
+    tmp.write_text(json.dumps(snap) + "\n", encoding="utf-8")
+    os.replace(tmp, pre_json)
+    sys.exit(0)
+
+if action == "post":
+    if not pre_json.is_file():
+        sys.exit(0)
+    pre = json.loads(pre_json.read_text(encoding="utf-8"))
+    pre_json.unlink(missing_ok=True)
+    post = read_snapshot()
+    agent_state = read_audio_agent_state()
+
+    dur_s = max(0.0, post["boottime"] - pre["boottime"])
+    delta_wh = (pre["energy_uwh"] - post["energy_uwh"]) / 1_000_000.0
+    drain_w = (delta_wh / (dur_s / 3600.0)) if dur_s >= 10 else 0.0
+
+    def pct(ticks_delta):
+        if dur_s <= 0:
+            return 0.0
+        return max(0.0, min(100.0, (ticks_delta / TICKS_PER_SEC) / dur_s * 100.0))
+
+    aosd_cnt = post["qcom"]["aosd"]["count"] - pre["qcom"]["aosd"]["count"]
+    aosd_ticks = post["qcom"]["aosd"]["accum"] - pre["qcom"]["aosd"]["accum"]
+    ddr_lpm_ticks = post["ddr_stats"]["lpm_0xd3"] - pre["ddr_stats"]["lpm_0xd3"]
+    ddr_200_ticks = post["ddr_stats"]["freq_200"] - pre["ddr_stats"]["freq_200"]
+    ddr_451_ticks = post["ddr_stats"]["freq_451"] - pre["ddr_stats"]["freq_451"]
+    adsp_ticks = post["qcom"]["adsp"]["accum"] - pre["qcom"]["adsp"]["accum"]
+    cdsp_ticks = post["qcom"]["cdsp"]["accum"] - pre["qcom"]["cdsp"]["accum"]
+    slpi_ticks = post["qcom"]["slpi"]["accum"] - pre["qcom"]["slpi"]["accum"]
+
+    aosd_pct = pct(aosd_ticks)
+    ddr_lpm_pct = pct(ddr_lpm_ticks)
+    ddr_200_pct = pct(ddr_200_ticks)
+    ddr_451_pct = pct(ddr_451_ticks)
+    adsp_pct = pct(adsp_ticks)
+    cdsp_pct = pct(cdsp_ticks)
+    slpi_pct = pct(slpi_ticks)
+
+    boot_offset_s = (pre["ddr_stats"]["total_ticks"] / TICKS_PER_SEC) - pre["boottime"]
+    aosd_last_exit_rel_s = ""
+    if aosd_cnt > 0 and post["qcom"]["aosd"]["last_exit"] > 0:
+        rel = (post["qcom"]["aosd"]["last_exit"] / TICKS_PER_SEC) - boot_offset_s - pre["boottime"]
+        aosd_last_exit_rel_s = f"{rel:.1f}"
+
+    wake_src = "rtc" if post["rtc_irq"] > pre["rtc_irq"] else "other"
+    pcm_was_open = agent_state.get("PCM_WAS_OPEN", "")
+    pcm_pre = pre.get("pcm_state", "")
+
+    header = (
+        "timestamp\tsleep_type\tdur_s\ton_bat\tdelta_wh\tdrain_w\t"
+        "aosd_pct\taosd_cnt\taosd_last_exit_rel_s\tddr_lpm_pct\t"
+        "ddr_200_pct\tddr_451_pct\tadsp_pct\tcdsp_pct\tslpi_pct\t"
+        "wake_src\tpcm_was_open\tpcm_pre\n"
+    )
+    row = (
+        f"{post['epoch']}\t{sleep_type}\t{dur_s:.1f}\t{pre['on_bat']}\t"
+        f"{delta_wh:.3f}\t{drain_w:.2f}\t{aosd_pct:.1f}\t{aosd_cnt}\t"
+        f"{aosd_last_exit_rel_s}\t{ddr_lpm_pct:.1f}\t{ddr_200_pct:.1f}\t"
+        f"{ddr_451_pct:.1f}\t{adsp_pct:.1f}\t{cdsp_pct:.1f}\t{slpi_pct:.1f}\t"
+        f"{wake_src}\t{pcm_was_open}\t{pcm_pre}\n"
+    )
+    tsv_path.parent.mkdir(parents=True, exist_ok=True)
+    if not tsv_path.is_file():
+        tsv_path.write_text(header, encoding="utf-8")
+    with tsv_path.open("a", encoding="utf-8") as f:
+        f.write(row)
+    os.chmod(tsv_path, 0o644)
+
+    if backfill and dur_s >= 10:
+        spawn_s0ix_backfill(post["epoch"], int(round(aosd_pct)))
+
+    if pre.get("poweroff_armed") == 1:
+        target = int(pre.get("poweroff_target", 0))
+        cur_raw = read_text(str(wakealarm_path))
+        cur_alarm = int(cur_raw) if cur_raw.isdigit() else 0
+        if cur_alarm == target or (0 < cur_alarm <= post["epoch"]):
+            clear_wakealarm()
+
+        if (
+            target > 0
+            and post["epoch"] >= target - 30
+            and wake_src == "rtc"
+            and (is_on_battery() or apo_test_ignore_ac)
+        ):
+            promoted = promote_session_snapshot(int(round(dur_s)))
+            if apo_dry:
+                append_log(
+                    f"DRY_RUN triggered (dur={dur_s:.1f}s wake={wake_src} promoted={promoted})"
+                )
+            else:
+                append_log(
+                    f"TRIGGERED auto-poweroff (dur={dur_s:.1f}s wake={wake_src} promoted={promoted})"
+                )
+                spawn_poweroff_confirm()
+        else:
+            append_log(
+                f"SKIPPED auto-poweroff (dur={dur_s:.1f}s epoch={post['epoch']} target={target} wake={wake_src} on_bat={is_on_battery()})"
+            )
+PY

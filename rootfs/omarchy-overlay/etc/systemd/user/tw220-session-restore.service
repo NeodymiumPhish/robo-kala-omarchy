@@ -1,0 +1,12 @@
+[Unit]
+Description=TW220 one-shot session restore after 24h auto-poweroff
+After=dbus.socket wayland-session-waitenv.service graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+ConditionPathExists=%h/.local/state/tw220/pending-session-restore.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/tw220-session-restore --restore
+
+[Install]
+WantedBy=graphical-session.target

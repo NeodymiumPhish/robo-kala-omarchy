@@ -1,0 +1,15 @@
+[Unit]
+Description=TW220 sleep agent (snapshot apps and suspend audio before s2idle)
+After=dbus.socket wayland-session-waitenv.service pipewire.service
+Requires=dbus.socket
+PartOf=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tw220-sleep-agent
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

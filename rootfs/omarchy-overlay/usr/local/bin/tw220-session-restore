@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Snapshot and one-shot restore Hyprland user apps across TW220 auto-poweroff."""
+
+import argparse
+import configparser
+import datetime
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".local" / "state" / "tw220"
+LAST_SUSPEND_FILE = STATE_DIR / "last-suspend-session.json"
+PENDING_RESTORE_FILE = STATE_DIR / "pending-session-restore.json"
+LAST_RESTORE_FILE = STATE_DIR / "last-session-restore.json"
+
+TERMINAL_CLASSES = {
+    "com.mitchellh.ghostty": ("ghostty", "--working-directory="),
+    "ghostty": ("ghostty", "--working-directory="),
+    "alacritty": ("alacritty", "--working-directory="),
+    "kitty": ("kitty", "--directory="),
+    "foot": ("foot", "--working-directory="),
+    "org.wezfurlong.wezterm": ("wezterm", "start --cwd "),
+}
+
+SKIP_CLASSES = {
+    "quickshell",
+    "omarchy-shell",
+    "wl-clipboard",
+    "xdg-desktop-portal-gtk",
+    "xdg-desktop-portal-hyprland",
+}
+
+DESKTOP_DIRS = [
+    Path.home() / ".local" / "share" / "applications",
+    Path("/usr/local/share/applications"),
+    Path("/usr/share/applications"),
+]
+
+BAD_EXEC_PREFIXES = ("/tmp/.mount_", "/run/", "/proc/")
+URL_HANDLER_EXEC_HINTS = ("open-url",)
+
+
+def hypr_env():
+    env = os.environ.copy()
+    xdg = env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = Path(xdg) / "hypr"
+        if hypr_dir.is_dir():
+            sigs = sorted(
+                (p for p in hypr_dir.iterdir() if p.is_dir()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if sigs:
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0].name
+    return env
+
+
+def hyprctl_json(args, timeout=5):
+    res = subprocess.run(
+        ["hyprctl", *args],
+        env=hypr_env(),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"hyprctl {args} failed")
+    return json.loads(res.stdout)
+
+
+def load_desktop_entries():
+    """Index visible [Desktop Entry] definitions without touching [Desktop Action ...]."""
+    entries = []
+    seen_ids = set()
+    for d in DESKTOP_DIRS:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.desktop")):
+            if p.name in seen_ids:
+                continue
+            cp = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                cp.read(p, encoding="utf-8")
+            except Exception:
+                continue
+            if not cp.has_section("Desktop Entry"):
+                continue
+            sec = cp["Desktop Entry"]
+            if sec.get("Type", "").strip() != "Application":
+                continue
+            if sec.get("Hidden", "false").strip().lower() == "true":
+                continue
+            exec_raw = sec.get("Exec", "").strip()
+            if not exec_raw:
+                continue
+            try:
+                tokens = shlex.split(exec_raw)
+            except ValueError:
+                tokens = exec_raw.split()
+            if not tokens:
+                continue
+            exe_token = tokens[0]
+            nodisplay = sec.get("NoDisplay", "false").strip().lower() == "true"
+            is_url_helper = any(h in exe_token.lower() for h in URL_HANDLER_EXEC_HINTS)
+            entry = {
+                "desktop_id": p.name,
+                "stem": p.stem.lower(),
+                "name": sec.get("Name", p.stem).strip(),
+                "wm_class": sec.get("StartupWMClass", "").strip().lower(),
+                "exec_raw": exec_raw,
+                "exec_base": Path(exe_token).name.lower(),
+                "nodisplay": nodisplay,
+                "is_url_helper": is_url_helper,
+            }
+            entries.append(entry)
+            seen_ids.add(p.name)
+    return entries
+
+
+def match_desktop(entries, cls, icls):
+    targets = [t.lower() for t in (cls, icls) if t]
+    if not targets:
+        return None
+    # Priority 1: exact StartupWMClass match (prefer visible, non-url-helper)
+    candidates = [e for e in entries if e["wm_class"] and e["wm_class"] in targets]
+    if candidates:
+        candidates.sort(key=lambda e: (e["nodisplay"], e["is_url_helper"]))
+        return candidates[0]
+    # Priority 2: visible desktop file stem match (skip URL handlers)
+    candidates = [
+        e for e in entries
+        if not e["nodisplay"] and not e["is_url_helper"] and e["stem"] in targets
+    ]
+    if candidates:
+        return candidates[0]
+    # Priority 3: visible Exec basename match
+    candidates = [
+        e for e in entries
+        if not e["nodisplay"] and not e["is_url_helper"] and e["exec_base"] in targets
+    ]
+    if candidates:
+        return candidates[0]
+    return None
+
+
+def find_terminal_cwd(pid):
+    """Best-effort working directory of a terminal's foreground child shell."""
+    if not pid:
+        return str(Path.home())
+    try:
+        task_dir = Path(f"/proc/{pid}/task")
+        child_pids = []
+        if task_dir.is_dir():
+            for t in task_dir.iterdir():
+                cf = t / "children"
+                if cf.is_file():
+                    child_pids.extend(cf.read_text().split())
+        # Prefer the deepest direct child with a readable, real cwd.
+        for cpid in reversed(child_pids):
+            cwd_link = Path(f"/proc/{cpid}/cwd")
+            if cwd_link.exists():
+                cwd = os.readlink(cwd_link)
+                if cwd and Path(cwd).is_dir():
+                    return cwd
+        cwd_link = Path(f"/proc/{pid}/cwd")
+        if cwd_link.exists():
+            cwd = os.readlink(cwd_link)
+            if cwd and Path(cwd).is_dir():
+                return cwd
+    except Exception:
+        pass
+    return str(Path.home())
+
+
+def safe_fallback_exec(pid):
+    if not pid:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        argv = [a.decode("utf-8", errors="replace") for a in raw.split(b"\x00") if a]
+    except Exception:
+        return None
+    if not argv:
+        return None
+    exe = argv[0]
+    if any(exe.startswith(pref) for pref in BAD_EXEC_PREFIXES):
+        return None
+    if os.path.isabs(exe):
+        if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+            return None
+    else:
+        if not shutil.which(exe):
+            return None
+    # Keep only the executable path to avoid replaying stale temp files/flags.
+    return shlex.quote(exe)
+
+
+def atomic_write_json(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def build_snapshot():
+    clients = hyprctl_json(["clients", "-j"])
+    entries = load_desktop_entries()
+    windows = []
+    seen_non_terminals = set()
+
+    for c in clients:
+        if not c.get("mapped", True) or c.get("hidden", False):
+            continue
+        ws_obj = c.get("workspace") or {}
+        ws_id = ws_obj.get("id")
+        if not isinstance(ws_id, int) or ws_id < 1:
+            continue
+        cls = (c.get("class") or "").strip()
+        icls = (c.get("initialClass") or "").strip()
+        key = (cls or icls).lower()
+        if not key or key in SKIP_CLASSES:
+            continue
+        pid = c.get("pid")
+        title = (c.get("title") or "").strip()
+
+        term_key = None
+        for k in (cls.lower(), icls.lower()):
+            if k in TERMINAL_CLASSES:
+                term_key = k
+                break
+
+        if term_key:
+            cwd = find_terminal_cwd(pid)
+            term_bin, term_flag = TERMINAL_CLASSES[term_key]
+            windows.append({
+                "workspace": ws_id,
+                "class": cls,
+                "initial_class": icls,
+                "title": title,
+                "desktop_id": None,
+                "is_terminal": True,
+                "terminal_bin": term_bin,
+                "terminal_flag": term_flag,
+                "cwd": cwd,
+                "fallback_exec": None,
+                "display_name": term_bin,
+            })
+            continue
+
+        if key in seen_non_terminals:
+            continue
+        seen_non_terminals.add(key)
+
+        entry = match_desktop(entries, cls, icls)
+        desktop_id = entry["desktop_id"] if entry else None
+        display_name = entry["name"] if entry else (cls or icls)
+        fallback_exec = None if desktop_id else safe_fallback_exec(pid)
+        if not desktop_id and not fallback_exec:
+            continue
+
+        windows.append({
+            "workspace": ws_id,
+            "class": cls,
+            "initial_class": icls,
+            "title": title,
+            "desktop_id": desktop_id,
+            "is_terminal": False,
+            "cwd": None,
+            "fallback_exec": fallback_exec,
+            "display_name": display_name,
+        })
+
+    windows.sort(key=lambda w: (w["workspace"], w["display_name"].lower()))
+    return {
+        "version": 1,
+        "saved_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "windows": windows,
+    }
+
+
+def launch_cmd_for(w):
+    if w.get("is_terminal"):
+        tbin = w.get("terminal_bin") or "ghostty"
+        tflag = w.get("terminal_flag") or "--working-directory="
+        cwd = w.get("cwd") or str(Path.home())
+        if not Path(cwd).is_dir():
+            cwd = str(Path.home())
+        if tflag.endswith(" "):
+            return f"uwsm-app -- {tbin} {tflag}{shlex.quote(cwd)}"
+        return f"uwsm-app -- {tbin} {tflag}{shlex.quote(cwd)}"
+    if w.get("desktop_id"):
+        return f"uwsm-app -- gtk-launch {shlex.quote(w['desktop_id'])}"
+    if w.get("fallback_exec"):
+        return f"uwsm-app -- {w['fallback_exec']}"
+    return None
+
+
+def wait_for_hyprland(timeout_s=20):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            mons = hyprctl_json(["monitors", "-j"], timeout=3)
+            if isinstance(mons, list) and len(mons) > 0:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def restore_session(source_path: Path, dry_run=False, consume=True):
+    if not source_path.is_file():
+        print(f"No snapshot file found: {source_path}")
+        return 0
+    data = json.loads(source_path.read_text(encoding="utf-8"))
+    windows = data.get("windows") or []
+
+    if not dry_run:
+        if not wait_for_hyprland(20):
+            print("Hyprland did not become ready within 20s; leaving pending file intact", file=sys.stderr)
+            return 1
+        time.sleep(3.0)
+        if consume and source_path == PENDING_RESTORE_FILE:
+            LAST_RESTORE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source_path, LAST_RESTORE_FILE)
+
+    open_classes = set()
+    try:
+        for c in hyprctl_json(["clients", "-j"]):
+            for k in (c.get("class"), c.get("initialClass")):
+                if k:
+                    open_classes.add(k.strip().lower())
+    except Exception:
+        pass
+
+    launched_names = []
+    skipped = []
+    env = hypr_env()
+    for w in windows:
+        cls_l = (w.get("class") or "").strip().lower()
+        icls_l = (w.get("initial_class") or "").strip().lower()
+        if not w.get("is_terminal") and ((cls_l and cls_l in open_classes) or (icls_l and icls_l in open_classes)):
+            skipped.append(f"{w.get('display_name')} (already open)")
+            continue
+        cmd = launch_cmd_for(w)
+        if not cmd:
+            skipped.append(f"{w.get('display_name')} (no launch cmd)")
+            continue
+        ws = w.get("workspace", 1)
+        dispatch_arg = f"[workspace {ws} silent] {cmd}"
+        if dry_run:
+            print(f"[DRY-RUN] ws={ws} name={w.get('display_name')!r} cmd={dispatch_arg}")
+            launched_names.append(w.get("display_name") or cls_l)
+            continue
+        res = subprocess.run(
+            ["hyprctl", "dispatch", "exec", dispatch_arg],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            launched_names.append(w.get("display_name") or cls_l)
+        else:
+            print(f"Failed to launch {dispatch_arg}: {res.stderr.strip()}", file=sys.stderr)
+        time.sleep(0.3)
+
+    for s in skipped:
+        print(f"[SKIP] {s}")
+
+    if not dry_run and launched_names:
+        summary = ", ".join(launched_names[:6])
+        if len(launched_names) > 6:
+            summary += f", +{len(launched_names) - 6} more"
+        subprocess.run(
+            [
+                "notify-send",
+                "-a", "TW220 Power",
+                "Session restored",
+                f"Re-opened {len(launched_names)} app(s) after 24h auto-poweroff: {summary}",
+            ],
+            env=env,
+            capture_output=True,
+            timeout=5,
+        )
+    print(f"{'Would launch' if dry_run else 'Launched'} {len(launched_names)} app(s).")
+    return 0
+
+
+def print_status():
+    for label, p in (
+        ("pending", PENDING_RESTORE_FILE),
+        ("last_suspend", LAST_SUSPEND_FILE),
+        ("last_restore", LAST_RESTORE_FILE),
+    ):
+        if p.is_file():
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                ws = d.get("windows") or []
+                names = ", ".join(f"{w.get('display_name')}@ws{w.get('workspace')}" for w in ws) or "(empty)"
+                extra = ""
+                if d.get("auto_poweroff_at"):
+                    extra = f" auto_poweroff_at={d['auto_poweroff_at']}"
+                print(f"{label}: {p} (saved_at={d.get('saved_at')}{extra}, {len(ws)} window(s)): {names}")
+            except Exception as e:
+                print(f"{label}: {p} (ERROR reading: {e})")
+        else:
+            print(f"{label}: none")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--snapshot", action="store_true")
+    ap.add_argument("--out", type=Path, default=LAST_SUSPEND_FILE)
+    ap.add_argument("--restore", action="store_true")
+    ap.add_argument("--now", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--file", type=Path, default=None)
+    ap.add_argument("--status", action="store_true")
+    args = ap.parse_args()
+
+    if args.snapshot:
+        snap = build_snapshot()
+        atomic_write_json(args.out, snap)
+        print(f"Saved {len(snap['windows'])} window(s) to {args.out}")
+        return 0
+    if args.status:
+        print_status()
+        return 0
+    if args.now:
+        src = args.file
+        if src is None:
+            src = LAST_RESTORE_FILE if LAST_RESTORE_FILE.is_file() else LAST_SUSPEND_FILE
+        return restore_session(src, dry_run=args.dry_run, consume=False)
+    if args.restore:
+        src = args.file
+        if src is None:
+            if PENDING_RESTORE_FILE.is_file():
+                src = PENDING_RESTORE_FILE
+            elif args.dry_run:
+                for cand in (LAST_SUSPEND_FILE, LAST_RESTORE_FILE):
+                    if cand.is_file():
+                        src = cand
+                        break
+                if src is None:
+                    src = PENDING_RESTORE_FILE
+            else:
+                src = PENDING_RESTORE_FILE
+        return restore_session(src, dry_run=args.dry_run, consume=(src == PENDING_RESTORE_FILE))
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

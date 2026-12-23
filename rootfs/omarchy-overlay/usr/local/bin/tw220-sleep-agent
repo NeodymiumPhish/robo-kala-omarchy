@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""User-session sleep agent for TW220: snapshot apps, pause MPRIS, and close ADSP PCM before s2idle."""
+
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+CONF_PATH = Path("/etc/tw220/sleep.conf")
+AUDIO_CARD = "alsa_card.platform-sound"
+TUNING_SERVICE = "omarchy-speaker-tuning.service"
+TUNING_SINK = "omarchy_speaker_tuning"
+PCM_GLOB = "/proc/asound/card0/pcm*/sub*/status"
+AUDIO_PM_PATHS = (
+    "/sys/bus/platform/devices/3250000.soundwire/power/runtime_status",
+    "/sys/bus/platform/devices/3240000.codec/power/runtime_status",
+    "/sys/bus/platform/devices/3370000.codec/power/runtime_status",
+)
+SESSION_RESTORE_BIN = "/usr/local/bin/tw220-session-restore"
+
+
+def log(msg):
+    print(f"tw220-sleep-agent: {msg}", flush=True)
+
+
+def runtime_state_path():
+    xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(xdg) / "tw220-sleep-audio.state"
+
+
+def read_conf():
+    cfg = {"SUSPEND_AUDIO_ON_SLEEP": "1"}
+    if not CONF_PATH.is_file():
+        return cfg
+    try:
+        for raw in CONF_PATH.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except Exception as e:
+        log(f"warn reading {CONF_PATH}: {e}")
+    return cfg
+
+
+def write_state(data: dict):
+    p = runtime_state_path()
+    tmp = p.with_suffix(".tmp")
+    lines = [f"{k}={v}" for k, v in data.items()]
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, p)
+
+
+def read_state():
+    p = runtime_state_path()
+    out = {}
+    if p.is_file():
+        for raw in p.read_text(encoding="utf-8").splitlines():
+            if "=" in raw:
+                k, v = raw.split("=", 1)
+                out[k.strip()] = v.strip()
+    return out
+
+
+def any_pcm_running():
+    import glob
+    for path in glob.glob(PCM_GLOB):
+        try:
+            txt = Path(path).read_text(encoding="utf-8", errors="ignore")
+            if "RUNNING" in txt:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def audio_pm_statuses():
+    statuses = {}
+    for p in AUDIO_PM_PATHS:
+        if os.path.exists(p):
+            try:
+                statuses[Path(p).parent.parent.name] = Path(p).read_text(encoding="utf-8").strip()
+            except Exception:
+                statuses[Path(p).parent.parent.name] = "err"
+    return statuses
+
+
+def audio_devices_suspended():
+    statuses = audio_pm_statuses()
+    return all(v == "suspended" for v in statuses.values())
+
+
+def get_audio_card_profile():
+    try:
+        res = subprocess.run(
+            ["pactl", "list", "cards"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception as e:
+        log(f"pactl list cards failed: {e}")
+        return None
+    in_card = False
+    for line in res.stdout.splitlines():
+        if line.startswith("Card #"):
+            in_card = False
+            continue
+        s = line.strip()
+        if s.startswith("Name:"):
+            in_card = (s.split(":", 1)[1].strip() == AUDIO_CARD)
+        elif in_card and s.startswith("Active Profile:"):
+            return s.split(":", 1)[1].strip()
+    return None
+
+
+def pause_mpris_players(session_bus):
+    if session_bus is None:
+        return
+    try:
+        res = session_bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListNames",
+            None,
+            GLib.VariantType("(as)"),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        names = res.unpack()[0]
+    except Exception as e:
+        log(f"ListNames failed: {e}")
+        return
+
+    for name in names:
+        if not name.startswith("org.mpris.MediaPlayer2."):
+            continue
+        try:
+            status_v = session_bus.call_sync(
+                name,
+                "/org/mpris/MediaPlayer2",
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                GLib.Variant("(ss)", ("org.mpris.MediaPlayer2.Player", "PlaybackStatus")),
+                GLib.VariantType("(v)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            status = status_v.unpack()[0]
+            if status == "Playing":
+                session_bus.call_sync(
+                    name,
+                    "/org/mpris/MediaPlayer2",
+                    "org.mpris.MediaPlayer2.Player",
+                    "Pause",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1000,
+                    None,
+                )
+                log(f"paused MPRIS player {name}")
+        except Exception:
+            pass
+
+
+def speaker_tuning_active():
+    res = subprocess.run(
+        ["systemctl", "--user", "is-active", "--quiet", TUNING_SERVICE],
+        timeout=3,
+    )
+    return res.returncode == 0
+
+
+def tuning_sink_present():
+    res = subprocess.run(
+        ["pactl", "list", "sinks", "short"],
+        capture_output=True,
+        text=True,
+        timeout=3,
+    )
+    return any(TUNING_SINK in line for line in res.stdout.splitlines())
+
+
+class SleepAgent:
+    def __init__(self):
+        self.sys_bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        try:
+            self.sess_bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except Exception:
+            self.sess_bus = None
+        self.inhibit_fd = None
+        self.loop = GLib.MainLoop()
+
+    def acquire_inhibitor(self):
+        self.release_inhibitor()
+        try:
+            params = GLib.Variant(
+                "(ssss)",
+                (
+                    "sleep",
+                    "TW220 Sleep Agent",
+                    "Snapshot apps and pause audio before sleep",
+                    "delay",
+                ),
+            )
+            res, fd_list = self.sys_bus.call_with_unix_fd_list_sync(
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Inhibit",
+                params,
+                GLib.VariantType("(h)"),
+                Gio.DBusCallFlags.NONE,
+                3000,
+                None,
+                None,
+            )
+            idx = res.unpack()[0]
+            if fd_list and idx < fd_list.get_length():
+                self.inhibit_fd = fd_list.get(idx)
+                log("acquired sleep delay inhibitor")
+        except Exception as e:
+            log(f"failed to acquire inhibitor: {e}")
+
+    def release_inhibitor(self):
+        if self.inhibit_fd is not None:
+            try:
+                os.close(self.inhibit_fd)
+            except OSError:
+                pass
+            self.inhibit_fd = None
+
+    def handle_pre_sleep(self):
+        cfg = read_conf()
+        # 1. Snapshot Hyprland windows before freeze / potential 24h auto-poweroff.
+        try:
+            res = subprocess.run(
+                [SESSION_RESTORE_BIN, "--snapshot"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            log(res.stdout.strip() or f"snapshot rc={res.returncode}")
+        except Exception as e:
+            log(f"snapshot error: {e}")
+
+        # 2. Record whether PCM was active before switching profile.
+        pcm_was_open = "1" if any_pcm_running() else "0"
+        state = {"PCM_WAS_OPEN": pcm_was_open, "SAVED_AUDIO_PROFILE": ""}
+
+        # 3. Pause MPRIS & switch ALSA card profile off so ADSP can sleep.
+        if cfg.get("SUSPEND_AUDIO_ON_SLEEP", "1") == "1":
+            pause_mpris_players(self.sess_bus)
+            prof = get_audio_card_profile()
+            if prof and prof.lower() != "off":
+                state["SAVED_AUDIO_PROFILE"] = prof
+                write_state(state)
+                res = subprocess.run(
+                    ["pactl", "set-card-profile", AUDIO_CARD, "off"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                log(f"set {AUDIO_CARD} profile off (was {prof}, rc={res.returncode})")
+            else:
+                write_state(state)
+
+            # Wait for PCM close and chained SoundWire/LPASS codec autosuspend
+            # (3s + 3s = ~6.1s when audio was just active; 0 ms when already suspended)
+            # so ADSP releases its DDR 451 MHz vote before s2idle begins.
+            t0 = time.monotonic()
+            deadline = t0 + 8.0
+            while time.monotonic() < deadline and (any_pcm_running() or not audio_devices_suspended()):
+                time.sleep(0.1)
+            waited = time.monotonic() - t0
+            log(f"audio idle wait={waited:.2f}s pcm_running={any_pcm_running()} pm={audio_pm_statuses()}")
+        else:
+            write_state(state)
+
+        self.release_inhibitor()
+
+    def handle_post_sleep(self):
+        self.acquire_inhibitor()
+        state = read_state()
+        saved = state.get("SAVED_AUDIO_PROFILE", "")
+        if saved:
+            time.sleep(0.5)
+            res = subprocess.run(
+                ["pactl", "set-card-profile", AUDIO_CARD, saved],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            log(f"restored {AUDIO_CARD} profile to {saved} (rc={res.returncode})")
+            time.sleep(1.0)
+            if speaker_tuning_active() and not tuning_sink_present():
+                log(f"{TUNING_SINK} missing after restore; restarting {TUNING_SERVICE}")
+                subprocess.run(
+                    ["systemctl", "--user", "restart", TUNING_SERVICE],
+                    timeout=10,
+                )
+            state["SAVED_AUDIO_PROFILE"] = ""
+            write_state(state)
+
+    def on_prepare_for_sleep(self, _conn, _sender, _path, _iface, _signal, params):
+        sleeping = bool(params.unpack()[0])
+        if sleeping:
+            self.handle_pre_sleep()
+        else:
+            self.handle_post_sleep()
+
+    def run(self):
+        self.acquire_inhibitor()
+        self.sys_bus.signal_subscribe(
+            "org.freedesktop.login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            "/org/freedesktop/login1",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self.on_prepare_for_sleep,
+        )
+
+        def _stop(_sig, _frame):
+            self.release_inhibitor()
+            self.loop.quit()
+
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+        self.loop.run()
+
+
+if __name__ == "__main__":
+    SleepAgent().run()
